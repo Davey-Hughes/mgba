@@ -229,6 +229,7 @@ static uint8_t GBASIONetlinkFinishNormal8(struct GBASIODriver* driver);
 static uint32_t GBASIONetlinkFinishNormal32(struct GBASIODriver* driver);
 static void _netlinkEvent(struct mTiming* timing, void* context, uint32_t cyclesLate);
 static void _frameEndEvent(struct mTiming* timing, void* context, uint32_t cyclesLate);
+static void _queueEvent(struct mTiming* timing, void* context, uint32_t cyclesLate);
 static void _updateReady(struct GBASIONetlink* nl);
 static void _send(struct GBASIONetlink* nl, uint64_t tick, uint8_t type, uint32_t a, uint32_t b);
 static void _sendTo(struct GBASIONetlink* nl, uint64_t tick, unsigned to, uint8_t type, uint32_t a, uint32_t b);
@@ -290,7 +291,6 @@ static void _peersChanged(struct GBASIONetlink* nl) {
 	nl->peerCartridgesSeen = 0;
 	nl->peerMultibootReady = 0;
 	nl->multibootReady = false;
-	nl->publishedSafeUntil = _now(nl);
 	nl->stateGeneration = (nl->stateGeneration + 1) & ~STATE_TOKEN_FLAGS;
 	if (nl->stateGeneration == 0) {
 		++nl->stateGeneration;
@@ -480,6 +480,9 @@ static void _sendTo(struct GBASIONetlink* nl, uint64_t tick, unsigned to, uint8_
 		_hold(nl, tick, to, msg);
 		return;
 	}
+	if (tick < nl->publishedSafeUntil) {
+		mLOG(GBA_SIO, ERROR, "netlink: stamp %" PRIu64 " below the promise, %" PRIu64, tick, nl->publishedSafeUntil);
+	}
 	nl->link->send_msg(nl->handle, tick, to, msg, sizeof(msg));
 }
 
@@ -505,12 +508,23 @@ static uint64_t _reported(const struct GBASIONetlink* nl, uint64_t now) {
 	return local;
 }
 
+/* `safe` is never below the promise, and becomes it. */
 static uint64_t _advance(struct GBASIONetlink* nl, uint64_t local, uint64_t safe, uint64_t request, uint32_t* wakeFlags) {
+	uint64_t bound;
 	if (nl->frame == GBA_NETLINK_AT_EDGE) {
 		_outsideFrame("advance");
 	}
 	if (nl->reportedLocalKnown && local < nl->reportedLocal) {
 		mLOG(GBA_SIO, ERROR, "netlink: local tick %" PRIu64 " below the last, %" PRIu64, local, nl->reportedLocal);
+	}
+	if (safe < nl->publishedSafeUntil) {
+		mLOG(GBA_SIO, ERROR, "netlink: safe tick %" PRIu64 " below the promise, %" PRIu64, safe, nl->publishedSafeUntil);
+	} else {
+		nl->publishedSafeUntil = safe;
+	}
+	bound = nl->publishedSafeUntil < nl->frameEnd ? nl->publishedSafeUntil : nl->frameEnd;
+	if (request > bound) {
+		mLOG(GBA_SIO, ERROR, "netlink: request %" PRIu64 " past %" PRIu64, request, bound);
 	}
 	nl->reportedLocal = local;
 	nl->reportedLocalKnown = true;
@@ -553,15 +567,10 @@ static uint64_t _commitTick(struct GBASIONetlink* nl) {
 	return commit < nl->publishedSafeUntil ? nl->publishedSafeUntil : commit;
 }
 
-static void _scheduleFinish(struct GBASIONetlink* nl, uint64_t finishTick, uint32_t cyclesLate) {
+static void _scheduleFinish(struct GBASIONetlink* nl, uint64_t finishTick) {
 	struct GBASIO* sio = nl->d.p;
 	uint64_t now = _now(nl);
 	int32_t delay = (finishTick > now) ? (int32_t) (finishTick - now) : 1;
-
-	delay -= (int32_t) cyclesLate;
-	if (delay < 1) {
-		delay = 1;
-	}
 
 	nl->transferActive = true;
 	nl->finishTick = finishTick;
@@ -570,7 +579,7 @@ static void _scheduleFinish(struct GBASIONetlink* nl, uint64_t finishTick, uint3
 	mTimingSchedule(&sio->p->timing, &sio->completeEvent, delay);
 }
 
-static void _handleMessage(struct GBASIONetlink* nl, const uint8_t* msg, uint64_t tick, unsigned from, uint32_t cyclesLate) {
+static void _handleMessage(struct GBASIONetlink* nl, const uint8_t* msg, uint64_t tick, unsigned from) {
 
 	switch (msg[0]) {
 	case NL_MODE:
@@ -625,7 +634,7 @@ static void _handleMessage(struct GBASIONetlink* nl, const uint8_t* msg, uint64_
 		 * master waits for it to move on. */
 		nl->pendingStart = true;
 		nl->pendingTick = tick;
-		_scheduleFinish(nl, tick + (uint64_t) _read32(&msg[4]), cyclesLate);
+		_scheduleFinish(nl, tick + (uint64_t) _read32(&msg[4]));
 		break;
 	case NL_LINES:
 		if (from < MAX_GBAS) {
@@ -730,11 +739,6 @@ static void _updateReady(struct GBASIONetlink* nl) {
 	sio->siocnt = GBASIOMultiplayerSetSlave(sio->siocnt, nl->selfId || nl->peers < 2);
 }
 
-static bool _transferDataComplete(struct GBASIONetlink* nl) {
-	return nl->peers >= 2 && nl->peers <= MAX_GBAS &&
-	       nl->received == ((1u << nl->peers) - 1u);
-}
-
 static void _latchPendingStart(struct GBASIONetlink* nl) {
 	uint32_t word;
 	uint64_t now = _now(nl);
@@ -745,39 +749,107 @@ static void _latchPendingStart(struct GBASIONetlink* nl) {
 	nl->pendingStart = false;
 	word = _localWord(nl);
 	_storeWord(nl, (unsigned) nl->selfId, word);
-	_send(nl, now, NL_XFER_DATA, word, 0);
+	_send(nl, _commitTick(nl), NL_XFER_DATA, word, 0);
 }
 
 
-static void _pump(struct GBASIONetlink* nl, uint32_t cyclesLate) {
+/* Books the queue's event at the earliest landing, or right away for one
+ * the machine has already run past. */
+static void _bookQueueEvent(struct GBASIONetlink* nl) {
+	struct mTiming* timing = &nl->d.p->p->timing;
+	uint64_t now;
+	mTimingDeschedule(timing, &nl->queueEvent);
+	if (!nl->queueCount) {
+		return;
+	}
+	now = _now(nl);
+	mTimingSchedule(timing, &nl->queueEvent, nl->queue[0].tick > now ? (int32_t) (nl->queue[0].tick - now) : 0);
+}
+
+/* Behind every message that lands no later, so equal ones keep the order
+ * they were received in. */
+static void _queueMessage(struct GBASIONetlink* nl, uint64_t tick, unsigned from, const uint8_t* msg) {
+	unsigned i;
+	if (nl->queueCount >= GBA_NETLINK_MAX_QUEUED) {
+		mLOG(GBA_SIO, ERROR, "netlink: more than %i messages waiting to land", GBA_NETLINK_MAX_QUEUED);
+		return;
+	}
+	i = nl->queueCount;
+	while (i > 0 && (nl->queue[i - 1].tick > tick || (nl->queue[i - 1].tick == tick && nl->queue[i - 1].from > from))) {
+		nl->queue[i] = nl->queue[i - 1];
+		--i;
+	}
+	nl->queue[i].tick = tick;
+	nl->queue[i].from = from;
+	memcpy(nl->queue[i].message, msg, NL_MSG_SIZE);
+	++nl->queueCount;
+}
+
+/* Takes every message the last advance made receivable. Each is applied at
+ * its landing tick, not now. */
+static void _pump(struct GBASIONetlink* nl) {
 	uint8_t msg[NL_MSG_SIZE];
 	uint64_t tick;
 	unsigned from;
-	size_t len = sizeof(msg);
+	size_t len;
+	bool queued = false;
 
 	if (nl->frame == GBA_NETLINK_AT_EDGE) {
 		_outsideFrame("recv_msg");
 		return;
 	}
 
-	/* recv_msg() deliberately exposes future-stamped messages so a core can book
-	 * their events. Do not, however, drain the NEXT transfer while this one is
-	 * still awaiting its completion interrupt. Doing that replaces the child's
-	 * scheduled completion before its program can write the following word. */
-	if (nl->transferActive && _transferDataComplete(nl)) {
+	for (;;) {
+		len = sizeof(msg);
+		if (!nl->link->recv_msg(nl->handle, &tick, &from, msg, &len)) {
+			if (!len) {
+				break;
+			}
+			/* Longer than anything this driver sends: dropped, so it does not
+			 * hold up the messages behind it. */
+			if (!nl->link->recv_msg(nl->handle, &tick, &from, NULL, &len)) {
+				break;
+			}
+			continue;
+		}
+		if (len == NL_MSG_SIZE) {
+			_queueMessage(nl, tick, from, msg);
+			queued = true;
+		}
+	}
+	if (queued) {
+		_bookQueueEvent(nl);
+	}
+}
+
+static void _queueEvent(struct mTiming* timing, void* context, uint32_t cyclesLate) {
+	struct GBASIONetlink* nl = context;
+	uint64_t now;
+	UNUSED(cyclesLate);
+
+	if (!nl->attached) {
+		return;
+	}
+	/* Applying a message may send, which waits for the next frame. */
+	if (nl->frame != GBA_NETLINK_IN_FRAME) {
+		if (nl->frame == GBA_NETLINK_AT_EDGE) {
+			_outsideFrame("message event");
+		}
+		mTimingSchedule(timing, &nl->queueEvent, 1);
 		return;
 	}
 
-	while (nl->link->recv_msg(nl->handle, &tick, &from, msg, &len)) {
-		if (len == NL_MSG_SIZE) {
-			_handleMessage(nl, msg, tick, from, cyclesLate);
-			_latchPendingStart(nl);
-			if (nl->transferActive && _transferDataComplete(nl)) {
-				break;
-			}
-		}
-		len = sizeof(msg);
+	/* Each one that has landed, those inside the instruction just finished
+	 * included. */
+	now = _now(nl);
+	while (nl->queueCount && nl->queue[0].tick <= now) {
+		struct GBASIONetlinkQueued landed = nl->queue[0];
+		--nl->queueCount;
+		memmove(&nl->queue[0], &nl->queue[1], nl->queueCount * sizeof(nl->queue[0]));
+		_handleMessage(nl, landed.message, landed.tick, landed.from);
+		_latchPendingStart(nl);
 	}
+	_bookQueueEvent(nl);
 }
 
 /* This machine's four data lines as the cable leaves them.
@@ -862,6 +934,11 @@ void GBASIONetlinkCreate(struct GBASIONetlink* nl, const struct retro_link_inter
 	nl->frameEndEvent.name = "GBA SIO Netlink Frame End";
 	nl->frameEndEvent.callback = _frameEndEvent;
 	nl->frameEndEvent.priority = 0;
+	/* A message landing at the link event's tick is applied before it. */
+	nl->queueEvent.context = nl;
+	nl->queueEvent.name = "GBA SIO Netlink Messages";
+	nl->queueEvent.callback = _queueEvent;
+	nl->queueEvent.priority = 0x7F;
 	nl->frame = GBA_NETLINK_AT_EDGE;
 	nl->grant = RETRO_LINK_UNBOUNDED;
 	nl->eventLimit = RETRO_LINK_UNBOUNDED;
@@ -904,6 +981,7 @@ static void GBASIONetlinkDeinit(struct GBASIODriver* driver) {
 	struct GBASIONetlink* nl = (struct GBASIONetlink*) driver;
 	mTimingDeschedule(&driver->p->p->timing, &nl->event);
 	mTimingDeschedule(&driver->p->p->timing, &nl->frameEndEvent);
+	mTimingDeschedule(&driver->p->p->timing, &nl->queueEvent);
 	GBASIONetlinkDestroy(nl);
 }
 
@@ -938,6 +1016,13 @@ static void GBASIONetlinkReset(struct GBASIODriver* driver) {
 	 * GBASIODolphinReset does the same thing for the same reason. */
 	mTimingDeschedule(&driver->p->p->timing, &nl->event);
 	mTimingSchedule(&driver->p->p->timing, &nl->event, (int32_t) nl->syncGrain);
+
+	/* Messages for this console are applied after its reset. Every one has
+	 * landed already, and the clock is left to anchor at its next reading. */
+	mTimingDeschedule(&driver->p->p->timing, &nl->queueEvent);
+	if (nl->queueCount) {
+		mTimingSchedule(&driver->p->p->timing, &nl->queueEvent, 0);
+	}
 }
 
 static void GBASIONetlinkSetMode(struct GBASIODriver* driver, enum GBASIOMode mode) {
@@ -1173,7 +1258,7 @@ static bool GBASIONetlinkStart(struct GBASIODriver* driver) {
 	/* Completion is scheduled here rather than left to mGBA, because it has to
 	 * land on the horizon the peers were told about and not at the instant the
 	 * guest wrote the start bit. */
-	_scheduleFinish(nl, finish, 0);
+	_scheduleFinish(nl, finish);
 	return false;
 }
 
@@ -1312,12 +1397,14 @@ static void _netlinkEvent(struct mTiming* timing, void* context, uint32_t cycles
 		do {
 			uint64_t local = _reported(nl, now);
 			uint64_t safe = local + nl->syncGrain;
-			nl->publishedSafeUntil = safe;
+			if (safe < nl->publishedSafeUntil) {
+				safe = nl->publishedSafeUntil;
+			}
 			grant = _advance(nl, local, safe, safe < nl->frameEnd ? safe : nl->frameEnd, NULL);
-			_pump(nl, cyclesLate);
+			_pump(nl);
 		} while (grant != RETRO_LINK_UNBOUNDED && grant <= now && grant < nl->frameEnd);
 	} else {
-		_pump(nl, cyclesLate);
+		_pump(nl);
 	}
 
 	/* Latch this machine's half once its clock reaches the transfer's start. */
@@ -1405,13 +1492,12 @@ void GBASIONetlinkFrameStart(struct GBASIONetlink* nl) {
 	 * so it returns without waiting. */
 	nl->frame = GBA_NETLINK_IN_FRAME;
 	safe = nl->publishedSafeUntil > nl->frameEdge ? nl->publishedSafeUntil : nl->frameEdge;
-	nl->publishedSafeUntil = safe;
 	_advance(nl, nl->frameEdge, safe, nl->frameEdge, &wakeFlags);
 
 	_sendHeld(nl);
 	/* Membership changes only at a frame edge. */
 	_refreshPeers(nl);
-	_pump(nl, 0);
+	_pump(nl);
 
 	/* The link event was booked under an earlier grant, or none. */
 	if (mTimingIsScheduled(timing, &nl->event)) {
@@ -1438,9 +1524,8 @@ void GBASIONetlinkFrameEnd(struct GBASIONetlink* nl) {
 	/* At the frame-end tick even when the last instruction ran past it: the
 	 * time beyond is carried into the next frame. */
 	safe = nl->publishedSafeUntil > nl->frameEnd ? nl->publishedSafeUntil : nl->frameEnd;
-	nl->publishedSafeUntil = safe;
 	_advance(nl, nl->frameEnd, safe, nl->frameEnd, NULL);
-	_pump(nl, 0);
+	_pump(nl);
 
 	nl->frameEdge = nl->frameEnd;
 	nl->frameEdgeKnown = true;

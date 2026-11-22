@@ -24,9 +24,18 @@ CXX_GUARD_START
 #define GBA_NETLINK_MAX_HELD 16
 #define GBA_NETLINK_MESSAGE_SIZE 12
 
+/* The most messages taken off the bus and waiting for their landing ticks. */
+#define GBA_NETLINK_MAX_QUEUED 64
+
 struct GBASIONetlinkHeldSend {
 	uint64_t tick;
 	unsigned to;
+	uint8_t message[GBA_NETLINK_MESSAGE_SIZE];
+};
+
+struct GBASIONetlinkQueued {
+	uint64_t tick;
+	unsigned from;
 	uint8_t message[GBA_NETLINK_MESSAGE_SIZE];
 };
 
@@ -98,6 +107,7 @@ struct GBASIONetlink {
 	 * promise and event cadence. Keeping two always-equal fields only allowed
 	 * transitions to update one without the other. */
 	uint64_t syncGrain;
+	/* The promise: the highest safe tick published, never lowered. */
 	uint64_t publishedSafeUntil;
 	uint64_t activeUntil;
 
@@ -175,6 +185,12 @@ struct GBASIONetlink {
 
 	struct GBASIONetlinkHeldSend held[GBA_NETLINK_MAX_HELD];
 	unsigned heldCount;
+
+	/* The pending queue, in landing order and then by sender, and the event
+	 * that applies each message at its landing tick. */
+	struct mTimingEvent queueEvent;
+	struct GBASIONetlinkQueued queue[GBA_NETLINK_MAX_QUEUED];
+	unsigned queueCount;
 };
 
 void GBASIONetlinkCreate(struct GBASIONetlink*, const struct retro_link_interface* link, unsigned port);
