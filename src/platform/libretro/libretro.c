@@ -55,6 +55,7 @@ static void GBARetroLog(struct mLogger* logger, int category, enum mLogLevel lev
 
 static void _postAudioBuffer(struct mAVStream*, struct mAudioBuffer*);
 static void _audioRateChanged(struct mAVStream*, unsigned rate);
+static void _swapLinkedBuffers(void* context);
 static void _setRumble(struct mRumbleIntegrator*, float level);
 static uint8_t _readLux(struct GBALuminanceSource* lux);
 static void _updateLux(struct GBALuminanceSource* lux);
@@ -102,6 +103,13 @@ static bool _linkWanted(void) {
 }
 
 static mColor* outputBuffer = NULL;
+/* While a port is attached, the core draws into one buffer and shows the
+ * other: a fixed span ends mid-picture, so retro_run shows the frame that
+ * finished last, swapped in at the start of VBlank. */
+static mColor* linkedBuffer = NULL;
+static mColor* drawingBuffer = NULL;
+static mColor* shownBuffer = NULL;
+static struct mCoreCallbacks linkedCallbacks;
 static int16_t *audioSampleBuffer = NULL;
 static size_t audioSampleBufferSize;
 static float audioSamplesPerFrameAvg;
@@ -658,10 +666,18 @@ void retro_run(void) {
 		}
 	}
 
-	core->runFrame(core);
+	if (GBASIONetlinkAttached(&netlink)) {
+		GBASIONetlinkFrameStart(&netlink);
+		while (!GBASIONetlinkFrameDone(&netlink)) {
+			core->runLoop(core);
+		}
+		GBASIONetlinkFrameEnd(&netlink);
+	} else {
+		core->runFrame(core);
+	}
 	unsigned width, height;
 	core->currentVideoSize(core, &width, &height);
-	videoCallback(outputBuffer, width, height, BYTES_PER_PIXEL * 256);
+	videoCallback(linkedBuffer ? shownBuffer : outputBuffer, width, height, BYTES_PER_PIXEL * 256);
 
 #ifdef M_CORE_GBA
 	if (core->platform(core) == mPLATFORM_GBA) {
@@ -960,6 +976,15 @@ bool retro_load_game(const struct retro_game_info* game) {
 			GBASIONetlinkCreate(&netlink, linkInterface, 0);
 			GBASIOSetDriver(&((struct GBA*) core->board)->sio, &netlink.d);
 			netlinkAttached = true;
+			if (GBASIONetlinkAttached(&netlink)) {
+				linkedBuffer = malloc(VIDEO_BUFF_SIZE);
+				memset(linkedBuffer, 0xFF, VIDEO_BUFF_SIZE);
+				drawingBuffer = outputBuffer;
+				shownBuffer = linkedBuffer;
+				memset(&linkedCallbacks, 0, sizeof(linkedCallbacks));
+				linkedCallbacks.videoFrameEnded = _swapLinkedBuffers;
+				core->addCoreCallbacks(core, &linkedCallbacks);
+			}
 		}
 	} else
 	#endif
@@ -1067,6 +1092,10 @@ void retro_unload_game(void) {
 		GBASIONetlinkDestroy(&netlink);
 		netlinkAttached = false;
 	}
+	free(linkedBuffer);
+	linkedBuffer = NULL;
+	drawingBuffer = NULL;
+	shownBuffer = NULL;
 	mCoreConfigDeinit(&core->config);
 	core->deinit(core);
 	mappedMemoryFree(data, dataSize);
@@ -1322,6 +1351,14 @@ static void _postAudioBuffer(struct mAVStream* stream, struct mAudioBuffer* buff
 		}
 		audioCallback(audioSampleBuffer, (size_t)produced);
 	}
+}
+
+static void _swapLinkedBuffers(void* context) {
+	UNUSED(context);
+	mColor* finished = drawingBuffer;
+	drawingBuffer = shownBuffer;
+	shownBuffer = finished;
+	core->setVideoBuffer(core, drawingBuffer, VIDEO_WIDTH_MAX);
 }
 
 static void _audioRateChanged(struct mAVStream* stream, unsigned rate) {

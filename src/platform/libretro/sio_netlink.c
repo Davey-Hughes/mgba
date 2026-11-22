@@ -201,7 +201,7 @@ enum {
 	NL_JOY_CMD,
 	NL_JOY_REPLY
 };
-#define NL_MSG_SIZE 12
+#define NL_MSG_SIZE GBA_NETLINK_MESSAGE_SIZE
 
 static void _write32(uint8_t* p, uint32_t v) {
 	p[0] = v & 0xFF;
@@ -228,6 +228,7 @@ static void GBASIONetlinkFinishMultiplayer(struct GBASIODriver* driver, uint16_t
 static uint8_t GBASIONetlinkFinishNormal8(struct GBASIODriver* driver);
 static uint32_t GBASIONetlinkFinishNormal32(struct GBASIODriver* driver);
 static void _netlinkEvent(struct mTiming* timing, void* context, uint32_t cyclesLate);
+static void _frameEndEvent(struct mTiming* timing, void* context, uint32_t cyclesLate);
 static void _updateReady(struct GBASIONetlink* nl);
 static void _send(struct GBASIONetlink* nl, uint64_t tick, uint8_t type, uint32_t a, uint32_t b);
 static void _sendTo(struct GBASIONetlink* nl, uint64_t tick, unsigned to, uint8_t type, uint32_t a, uint32_t b);
@@ -447,6 +448,24 @@ static void _updateMultibootReady(struct GBASIONetlink* nl) {
 	_send(nl, _commitTick(nl), NL_LINES, nl->lines, _stateToken(nl));
 }
 
+/* A call on the port where the header allows none. Logged as an error, which
+ * fails a harness run. */
+static void _outsideFrame(const char* call) {
+	mLOG(GBA_SIO, ERROR, "netlink: %s outside the frame", call);
+}
+
+static void _hold(struct GBASIONetlink* nl, uint64_t tick, unsigned to, const uint8_t* msg) {
+	struct GBASIONetlinkHeldSend* held;
+	if (nl->heldCount >= GBA_NETLINK_MAX_HELD) {
+		mLOG(GBA_SIO, ERROR, "netlink: more than %i sends held outside the frame", GBA_NETLINK_MAX_HELD);
+		return;
+	}
+	held = &nl->held[nl->heldCount++];
+	held->tick = tick;
+	held->to = to;
+	memcpy(held->message, msg, NL_MSG_SIZE);
+}
+
 static void _sendTo(struct GBASIONetlink* nl, uint64_t tick, unsigned to, uint8_t type, uint32_t a, uint32_t b) {
 	uint8_t msg[NL_MSG_SIZE];
 	memset(msg, 0, sizeof(msg));
@@ -454,7 +473,49 @@ static void _sendTo(struct GBASIONetlink* nl, uint64_t tick, unsigned to, uint8_
 	msg[1] = (uint8_t) nl->selfId;
 	_write32(&msg[4], a);
 	_write32(&msg[8], b);
+	/* Asked for in retro_load_game, retro_reset or retro_unserialize, or past
+	 * the frame-end tick: the header allows no send there, so it waits for
+	 * the next frame-start advance. */
+	if (nl->frame != GBA_NETLINK_IN_FRAME) {
+		_hold(nl, tick, to, msg);
+		return;
+	}
 	nl->link->send_msg(nl->handle, tick, to, msg, sizeof(msg));
+}
+
+/* In the order asked, none below the promise just published. */
+static void _sendHeld(struct GBASIONetlink* nl) {
+	unsigned i;
+	for (i = 0; i < nl->heldCount; ++i) {
+		struct GBASIONetlinkHeldSend* held = &nl->held[i];
+		uint64_t tick = held->tick < nl->publishedSafeUntil ? nl->publishedSafeUntil : held->tick;
+		nl->link->send_msg(nl->handle, tick, held->to, held->message, NL_MSG_SIZE);
+	}
+	nl->heldCount = 0;
+}
+
+/* Where the port stands for an advance: the machine's tick, but never past the
+ * latest grant or the frame-end tick. An instruction finished past either
+ * counts as having stopped there, and the time beyond is carried. */
+static uint64_t _reported(const struct GBASIONetlink* nl, uint64_t now) {
+	uint64_t local = now < nl->frameEnd ? now : nl->frameEnd;
+	if (nl->grant != RETRO_LINK_UNBOUNDED && nl->grant < local) {
+		local = nl->grant;
+	}
+	return local;
+}
+
+static uint64_t _advance(struct GBASIONetlink* nl, uint64_t local, uint64_t safe, uint64_t request, uint32_t* wakeFlags) {
+	if (nl->frame == GBA_NETLINK_AT_EDGE) {
+		_outsideFrame("advance");
+	}
+	if (nl->reportedLocalKnown && local < nl->reportedLocal) {
+		mLOG(GBA_SIO, ERROR, "netlink: local tick %" PRIu64 " below the last, %" PRIu64, local, nl->reportedLocal);
+	}
+	nl->reportedLocal = local;
+	nl->reportedLocalKnown = true;
+	nl->grant = nl->link->advance(nl->handle, local, safe, request, wakeFlags);
+	return nl->grant;
 }
 
 /* The earliest tick this core may make something happen at. Deferring an
@@ -667,6 +728,11 @@ static void _pump(struct GBASIONetlink* nl, uint32_t cyclesLate) {
 	unsigned from;
 	size_t len = sizeof(msg);
 
+	if (nl->frame == GBA_NETLINK_AT_EDGE) {
+		_outsideFrame("recv_msg");
+		return;
+	}
+
 	/* recv_msg() deliberately exposes future-stamped messages so a core can book
 	 * their events. Do not, however, drain the NEXT transfer while this one is
 	 * still awaiting its completion interrupt. Doing that replaces the child's
@@ -763,6 +829,15 @@ void GBASIONetlinkCreate(struct GBASIONetlink* nl, const struct retro_link_inter
 	nl->event.callback = _netlinkEvent;
 	nl->event.priority = 0x80;
 
+	/* Priority 0: the other events due at the frame-end tick belong to the
+	 * next frame. */
+	nl->frameEndEvent.context = nl;
+	nl->frameEndEvent.name = "GBA SIO Netlink Frame End";
+	nl->frameEndEvent.callback = _frameEndEvent;
+	nl->frameEndEvent.priority = 0;
+	nl->frame = GBA_NETLINK_AT_EDGE;
+	nl->grant = RETRO_LINK_UNBOUNDED;
+
 	nl->link = link;
 	nl->port = port;
 	nl->syncGrain = NETLINK_GRAIN;
@@ -800,6 +875,7 @@ static bool GBASIONetlinkInit(struct GBASIODriver* driver) {
 static void GBASIONetlinkDeinit(struct GBASIODriver* driver) {
 	struct GBASIONetlink* nl = (struct GBASIONetlink*) driver;
 	mTimingDeschedule(&driver->p->p->timing, &nl->event);
+	mTimingDeschedule(&driver->p->p->timing, &nl->frameEndEvent);
 	GBASIONetlinkDestroy(nl);
 }
 
@@ -817,6 +893,12 @@ static void GBASIONetlinkReset(struct GBASIODriver* driver) {
 	 */
 	nl->haveRaw = false;
 	nl->linesPublished = false;
+
+	/* The edge is taken from the clock again at the next frame-start advance,
+	 * where the port's ticks may move on. Held sends stay held. */
+	nl->frameEdgeKnown = false;
+	nl->reportedLocalKnown = false;
+	nl->grant = RETRO_LINK_UNBOUNDED;
 
 	/* Put the pump back on the schedule.
 	 *
@@ -959,6 +1041,10 @@ static bool GBASIONetlinkStart(struct GBASIODriver* driver) {
 	uint64_t finish;
 	int32_t cycles;
 
+	/* Only the running game starts a transfer, and it runs only in a frame. */
+	if (nl->frame == GBA_NETLINK_AT_EDGE) {
+		_outsideFrame("transfer start");
+	}
 	_refreshPeers(nl);
 
 	if (!_carried(nl->mode)) {
@@ -1153,11 +1239,24 @@ static uint32_t GBASIONetlinkFinishNormal32(struct GBASIODriver* driver) {
 
 static void _netlinkEvent(struct mTiming* timing, void* context, uint32_t cyclesLate) {
 	struct GBASIONetlink* nl = context;
-	_updateMultibootReady(nl);
-	uint64_t now = _now(nl);
+	uint64_t now;
 	uint64_t grant;
-	uint32_t wakeFlags = RETRO_LINK_WAKE_NONE;
 	int32_t step;
+
+	if (!nl->attached) {
+		return;
+	}
+
+	/* Due at or after the frame-end tick, this waits for the next frame. */
+	now = _now(nl);
+	if (nl->frame != GBA_NETLINK_IN_FRAME || now - cyclesLate >= nl->frameEnd) {
+		if (nl->frame == GBA_NETLINK_AT_EDGE) {
+			_outsideFrame("link event");
+		}
+		mTimingSchedule(timing, &nl->event, 1);
+		return;
+	}
+	_updateMultibootReady(nl);
 
 	/* Publish before reading. A peer parked on this core's horizon cannot move
 	 * until it has been told the horizon moved, and it may be sitting on the
@@ -1165,14 +1264,20 @@ static void _netlinkEvent(struct mTiming* timing, void* context, uint32_t cycles
 	/* Only when somebody is on this wire. An uncabled port's advance returns
 	 * unbounded every time, and the only thing it costs is the lock it takes to
 	 * say so -- millions of times over a session. */
+	grant = nl->grant;
 	if (nl->peers >= 2 || nl->transferActive || nl->pendingStart) {
-		nl->publishedSafeUntil = now + nl->syncGrain;
-		grant = nl->link->advance(nl->handle, now, now + nl->syncGrain,
-		                          now + nl->syncGrain, &wakeFlags);
+		/* Asked again while the machine stands at or past the grant, never
+		 * past the frame-end tick. */
+		do {
+			uint64_t local = _reported(nl, now);
+			uint64_t safe = local + nl->syncGrain;
+			nl->publishedSafeUntil = safe;
+			grant = _advance(nl, local, safe, safe < nl->frameEnd ? safe : nl->frameEnd, NULL);
+			_pump(nl, cyclesLate);
+		} while (grant != RETRO_LINK_UNBOUNDED && grant <= now && grant < nl->frameEnd);
 	} else {
-		grant = RETRO_LINK_UNBOUNDED;
+		_pump(nl, cyclesLate);
 	}
-	_pump(nl, cyclesLate);
 
 	/* Latch this machine's half once its clock reaches the transfer's start. */
 	_latchPendingStart(nl);
@@ -1203,9 +1308,6 @@ static void _netlinkEvent(struct mTiming* timing, void* context, uint32_t cycles
 	 * blind window on a coarse-to-fine transition. */
 	nl->syncGrain = _schedulingGrain(nl, nl->mode, now);
 	step = (int32_t) nl->syncGrain;
-	if (wakeFlags != RETRO_LINK_WAKE_NONE && grant <= now) {
-		step = 1;
-	}
 
 	/* Coarsen while there is nothing on either wire and nothing in flight. The
 	 * checks are cheap and local; the thing being avoided is not. */
@@ -1213,9 +1315,6 @@ static void _netlinkEvent(struct mTiming* timing, void* context, uint32_t cycles
 		step = NETLINK_IDLE_GRAIN;
 	}
 
-	if (grant != RETRO_LINK_UNBOUNDED && grant > now && grant - now < (uint64_t) step) {
-		step = (int32_t) (grant - now);
-	}
 	if (nl->pendingStart && nl->wordReadyTick > now &&
 	    nl->wordReadyTick - now < (uint64_t) step) {
 		step = (int32_t) (nl->wordReadyTick - now);
@@ -1225,5 +1324,82 @@ static void _netlinkEvent(struct mTiming* timing, void* context, uint32_t cycles
 	if (step < 1) {
 		step = 1;
 	}
+
+	/* Never past the grant, counted from where the machine stands: time an
+	 * instruction ran past an earlier grant is carried, not run again. */
+	if (grant != RETRO_LINK_UNBOUNDED && grant > now && grant - now < (uint64_t) step) {
+		step = (int32_t) (grant - now);
+	}
 	mTimingSchedule(timing, &nl->event, step);
+}
+
+static void _frameEndEvent(struct mTiming* timing, void* context, uint32_t cyclesLate) {
+	struct GBASIONetlink* nl = context;
+	UNUSED(timing);
+	UNUSED(cyclesLate);
+	nl->frame = GBA_NETLINK_FRAME_ENDED;
+	/* Stop here, a halted CPU too. */
+	GBAInterrupt(nl->d.p->p);
+}
+
+bool GBASIONetlinkAttached(const struct GBASIONetlink* nl) {
+	return nl->attached;
+}
+
+void GBASIONetlinkFrameStart(struct GBASIONetlink* nl) {
+	struct mTiming* timing;
+	uint64_t now;
+	uint64_t safe;
+	uint32_t wakeFlags = RETRO_LINK_WAKE_NONE;
+
+	if (!nl->attached) {
+		return;
+	}
+	timing = &nl->d.p->p->timing;
+	now = _now(nl);
+	if (!nl->frameEdgeKnown) {
+		nl->frameEdge = now;
+		nl->frameEdgeKnown = true;
+	}
+	nl->frameEnd = nl->frameEdge + GBA_NETLINK_FRAME_SPAN;
+
+	/* Before any other call on the port. It asks for nothing past the edge,
+	 * so it returns without waiting. */
+	nl->frame = GBA_NETLINK_IN_FRAME;
+	safe = nl->publishedSafeUntil > nl->frameEdge ? nl->publishedSafeUntil : nl->frameEdge;
+	nl->publishedSafeUntil = safe;
+	_advance(nl, nl->frameEdge, safe, nl->frameEdge, &wakeFlags);
+
+	_sendHeld(nl);
+	/* Membership changes only at a frame edge. */
+	_refreshPeers(nl);
+	_pump(nl, 0);
+
+	mTimingDeschedule(timing, &nl->frameEndEvent);
+	mTimingSchedule(timing, &nl->frameEndEvent, now < nl->frameEnd ? (int32_t) (nl->frameEnd - now) : 1);
+}
+
+bool GBASIONetlinkFrameDone(const struct GBASIONetlink* nl) {
+	return nl->frame != GBA_NETLINK_IN_FRAME;
+}
+
+void GBASIONetlinkFrameEnd(struct GBASIONetlink* nl) {
+	uint64_t safe;
+
+	if (!nl->attached) {
+		return;
+	}
+	/* At the frame-end tick even when the last instruction ran past it: the
+	 * time beyond is carried into the next frame. */
+	safe = nl->publishedSafeUntil > nl->frameEnd ? nl->publishedSafeUntil : nl->frameEnd;
+	nl->publishedSafeUntil = safe;
+	_advance(nl, nl->frameEnd, safe, nl->frameEnd, NULL);
+	_pump(nl, 0);
+
+	nl->frameEdge = nl->frameEnd;
+	nl->frameEdgeKnown = true;
+	nl->frame = GBA_NETLINK_AT_EDGE;
+	/* Read the clock where the machine stopped, so a reset at this edge
+	 * carries the ticks on from there. */
+	_now(nl);
 }

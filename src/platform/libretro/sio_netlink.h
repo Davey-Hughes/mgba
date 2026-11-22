@@ -15,6 +15,31 @@ CXX_GUARD_START
 
 #include "libretro.h"
 
+/* One retro_run of a linked GBA, in link ticks: mGBA's VIDEO_TOTAL_LENGTH, so
+ * the consoles on a bus reach every frame edge at the same instant. */
+#define GBA_NETLINK_FRAME_SPAN 280896
+
+/* Sends asked for outside the frame, where the header allows none, are held
+ * and sent after the next frame-start advance. */
+#define GBA_NETLINK_MAX_HELD 16
+#define GBA_NETLINK_MESSAGE_SIZE 12
+
+struct GBASIONetlinkHeldSend {
+	uint64_t tick;
+	unsigned to;
+	uint8_t message[GBA_NETLINK_MESSAGE_SIZE];
+};
+
+enum GBASIONetlinkFrame {
+	/* Between two retro_run calls, as in retro_load_game, retro_reset and
+	 * retro_unserialize. */
+	GBA_NETLINK_AT_EDGE,
+	/* From the frame-start advance until the frame-end event. */
+	GBA_NETLINK_IN_FRAME,
+	/* From the frame-end event until the frame-end publish. */
+	GBA_NETLINK_FRAME_ENDED
+};
+
 /* A GBA link cable carried by the frontend's link bus.
  *
  * This is GBASIOLockstepCoordinator's job done one level up. The coordinator
@@ -129,10 +154,41 @@ struct GBASIONetlink {
 	uint32_t normalData[MAX_GBAS];
 
 	uint32_t received;
+
+	/* The frame. Its edge is the tick the previous frame-end publish gave, and
+	 * is unknown after an attach or a reset until the next frame-start
+	 * advance takes it from the clock. */
+	struct mTimingEvent frameEndEvent;
+	enum GBASIONetlinkFrame frame;
+	uint64_t frameEdge;
+	bool frameEdgeKnown;
+	uint64_t frameEnd;
+
+	/* The latest grant, and the local tick the latest advance reported, which
+	 * may only go back across a reset. */
+	uint64_t grant;
+	uint64_t reportedLocal;
+	bool reportedLocalKnown;
+
+	struct GBASIONetlinkHeldSend held[GBA_NETLINK_MAX_HELD];
+	unsigned heldCount;
 };
 
 void GBASIONetlinkCreate(struct GBASIONetlink*, const struct retro_link_interface* link, unsigned port);
 void GBASIONetlinkDestroy(struct GBASIONetlink*);
+
+/* While a port is attached, retro_run calls GBASIONetlinkFrameStart, runs the
+ * core until GBASIONetlinkFrameDone, then calls GBASIONetlinkFrameEnd. */
+bool GBASIONetlinkAttached(const struct GBASIONetlink*);
+/* The frame-start advance, then the held sends, the membership and the
+ * messages it made receivable; books the frame-end event a span after the
+ * edge. */
+void GBASIONetlinkFrameStart(struct GBASIONetlink*);
+/* The frame-end event has fired. */
+bool GBASIONetlinkFrameDone(const struct GBASIONetlink*);
+/* The frame-end publish and the messages it made receivable; the frame-end
+ * tick becomes the next edge. */
+void GBASIONetlinkFrameEnd(struct GBASIONetlink*);
 
 CXX_GUARD_END
 
