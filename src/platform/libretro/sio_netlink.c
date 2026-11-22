@@ -515,7 +515,34 @@ static uint64_t _advance(struct GBASIONetlink* nl, uint64_t local, uint64_t safe
 	nl->reportedLocal = local;
 	nl->reportedLocalKnown = true;
 	nl->grant = nl->link->advance(nl->handle, local, safe, request, wakeFlags);
+	if (nl->grant == RETRO_LINK_UNBOUNDED) {
+		nl->eventLimit = RETRO_LINK_UNBOUNDED;
+	} else {
+		uint64_t now = _now(nl);
+		nl->eventLimit = nl->grant > now ? nl->grant : now + 1;
+	}
 	return nl->grant;
+}
+
+/* The machine runs on to the link event, so while a frame runs it falls due
+ * at the latest grant at most, or one cycle on when the machine already
+ * stands past it. */
+static void _bookLinkEvent(struct GBASIONetlink* nl, int32_t step) {
+	struct mTiming* timing = &nl->d.p->p->timing;
+	if (nl->frame == GBA_NETLINK_IN_FRAME && nl->grant != RETRO_LINK_UNBOUNDED) {
+		uint64_t now = _now(nl);
+		if (nl->grant <= now) {
+			/* Finishing an instruction past the grant. */
+			step = 1;
+			if (nl->eventLimit < now + 1) {
+				nl->eventLimit = now + 1;
+			}
+		} else if (nl->grant - now < (uint64_t) step) {
+			step = (int32_t) (nl->grant - now);
+		}
+	}
+	mTimingDeschedule(timing, &nl->event);
+	mTimingSchedule(timing, &nl->event, step);
 }
 
 /* The earliest tick this core may make something happen at. Deferring an
@@ -837,6 +864,7 @@ void GBASIONetlinkCreate(struct GBASIONetlink* nl, const struct retro_link_inter
 	nl->frameEndEvent.priority = 0;
 	nl->frame = GBA_NETLINK_AT_EDGE;
 	nl->grant = RETRO_LINK_UNBOUNDED;
+	nl->eventLimit = RETRO_LINK_UNBOUNDED;
 
 	nl->link = link;
 	nl->port = port;
@@ -899,6 +927,7 @@ static void GBASIONetlinkReset(struct GBASIODriver* driver) {
 	nl->frameEdgeKnown = false;
 	nl->reportedLocalKnown = false;
 	nl->grant = RETRO_LINK_UNBOUNDED;
+	nl->eventLimit = RETRO_LINK_UNBOUNDED;
 
 	/* Put the pump back on the schedule.
 	 *
@@ -930,8 +959,7 @@ static void GBASIONetlinkSetMode(struct GBASIODriver* driver, enum GBASIOMode mo
 	nl->received = 0;
 	nl->syncGrain = _schedulingGrain(nl, mode, _now(nl));
 	if (nl->d.p && nl->d.p->p) {
-		mTimingDeschedule(&nl->d.p->p->timing, &nl->event);
-		mTimingSchedule(&nl->d.p->p->timing, &nl->event, (int32_t) nl->syncGrain);
+		_bookLinkEvent(nl, (int32_t) nl->syncGrain);
 	}
 
 	mLOG(GBA_SIO, DEBUG, "netlink: mode -> %i (peers %u, id %i)", (int) mode, nl->peers, nl->selfId);
@@ -1247,8 +1275,14 @@ static void _netlinkEvent(struct mTiming* timing, void* context, uint32_t cycles
 		return;
 	}
 
-	/* Due at or after the frame-end tick, this waits for the next frame. */
+	/* The machine runs on to this event, so it must not fall due past the
+	 * grant. */
 	now = _now(nl);
+	if (nl->frame == GBA_NETLINK_IN_FRAME && now - cyclesLate > nl->eventLimit) {
+		mLOG(GBA_SIO, ERROR, "netlink: link event due at %" PRIu64 ", past %" PRIu64, now - cyclesLate, nl->eventLimit);
+	}
+
+	/* Due at or after the frame-end tick, this waits for the next frame. */
 	if (nl->frame != GBA_NETLINK_IN_FRAME || now - cyclesLate >= nl->frameEnd) {
 		if (nl->frame == GBA_NETLINK_AT_EDGE) {
 			_outsideFrame("link event");
@@ -1265,7 +1299,7 @@ static void _netlinkEvent(struct mTiming* timing, void* context, uint32_t cycles
 	 * unbounded every time, and the only thing it costs is the lock it takes to
 	 * say so -- millions of times over a session. */
 	grant = nl->grant;
-	if (nl->peers >= 2 || nl->transferActive || nl->pendingStart) {
+	if (nl->peers >= 2 || nl->transferActive || nl->pendingStart || grant != RETRO_LINK_UNBOUNDED) {
 		/* Asked again while the machine stands at or past the grant, never
 		 * past the frame-end tick. */
 		do {
@@ -1325,12 +1359,9 @@ static void _netlinkEvent(struct mTiming* timing, void* context, uint32_t cycles
 		step = 1;
 	}
 
-	/* Never past the grant, counted from where the machine stands: time an
-	 * instruction ran past an earlier grant is carried, not run again. */
-	if (grant != RETRO_LINK_UNBOUNDED && grant > now && grant - now < (uint64_t) step) {
-		step = (int32_t) (grant - now);
-	}
-	mTimingSchedule(timing, &nl->event, step);
+	/* Counted from where the machine stands: time an instruction ran past an
+	 * earlier grant is carried, not run again. */
+	_bookLinkEvent(nl, step);
 }
 
 static void _frameEndEvent(struct mTiming* timing, void* context, uint32_t cyclesLate) {
@@ -1374,6 +1405,14 @@ void GBASIONetlinkFrameStart(struct GBASIONetlink* nl) {
 	/* Membership changes only at a frame edge. */
 	_refreshPeers(nl);
 	_pump(nl, 0);
+
+	/* The link event was booked under an earlier grant, or none. */
+	if (mTimingIsScheduled(timing, &nl->event)) {
+		int32_t until = mTimingUntil(timing, &nl->event);
+		if (until > 0 && now + (uint64_t) until > nl->eventLimit) {
+			_bookLinkEvent(nl, until);
+		}
+	}
 
 	mTimingDeschedule(timing, &nl->frameEndEvent);
 	mTimingSchedule(timing, &nl->frameEndEvent, now < nl->frameEnd ? (int32_t) (nl->frameEnd - now) : 1);

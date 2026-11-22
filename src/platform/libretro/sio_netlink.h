@@ -169,6 +169,9 @@ struct GBASIONetlink {
 	uint64_t grant;
 	uint64_t reportedLocal;
 	bool reportedLocalKnown;
+	/* The latest tick the link event may fall due at: the grant, or one cycle
+	 * on when the machine already stands past it. */
+	uint64_t eventLimit;
 
 	struct GBASIONetlinkHeldSend held[GBA_NETLINK_MAX_HELD];
 	unsigned heldCount;
