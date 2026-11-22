@@ -501,8 +501,9 @@ void GBAAudioSerialize(const struct GBAAudio* audio, struct GBASerializedState* 
 }
 
 void GBAAudioDeserialize(struct GBAAudio* audio, const struct GBASerializedState* state) {
-	GBAudioPSGDeserialize(&audio->psg, &state->audio.psg, &state->audio.flags);
-
+	// These writes run each channel up to now, so they come before the
+	// channels are loaded, and NR52 keeps the state's channel bits
+	uint8_t nr52 = *audio->psg.nr52;
 	uint16_t reg;
 	LOAD_16(reg, GBA_REG_SOUND1CNT_X, state->io);
 	GBAIOWrite(audio->p, GBA_REG_SOUND1CNT_X, reg & 0x7FFF);
@@ -512,6 +513,9 @@ void GBAAudioDeserialize(struct GBAAudio* audio, const struct GBASerializedState
 	GBAIOWrite(audio->p, GBA_REG_SOUND3CNT_X, reg & 0x7FFF);
 	LOAD_16(reg, GBA_REG_SOUND4CNT_HI, state->io);
 	GBAIOWrite(audio->p, GBA_REG_SOUND4CNT_HI, reg & 0x7FFF);
+	*audio->psg.nr52 = nr52;
+
+	GBAudioPSGDeserialize(&audio->psg, &state->audio.psg, &state->audio.flags);
 
 	LOAD_32(audio->chA.internalSample, 0, &state->audio.internalA);
 	LOAD_32(audio->chB.internalSample, 0, &state->audio.internalB);
