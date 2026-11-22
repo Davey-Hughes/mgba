@@ -1268,6 +1268,7 @@ static uint32_t GBASIONetlinkFinishNormal32(struct GBASIODriver* driver) {
 static void _netlinkEvent(struct mTiming* timing, void* context, uint32_t cyclesLate) {
 	struct GBASIONetlink* nl = context;
 	uint64_t now;
+	uint64_t due;
 	uint64_t grant;
 	int32_t step;
 
@@ -1276,10 +1277,16 @@ static void _netlinkEvent(struct mTiming* timing, void* context, uint32_t cycles
 	}
 
 	/* The machine runs on to this event, so it must not fall due past the
-	 * grant. */
+	 * grant. Its own tick: an earlier event of this tick may have run the
+	 * machine on already, as an interrupt's entry does, which is the
+	 * instruction in progress. */
 	now = _now(nl);
-	if (nl->frame == GBA_NETLINK_IN_FRAME && now - cyclesLate > nl->eventLimit) {
-		mLOG(GBA_SIO, ERROR, "netlink: link event due at %" PRIu64 ", past %" PRIu64, now - cyclesLate, nl->eventLimit);
+	due = now - cyclesLate;
+	if (*timing->relativeCycles > 0) {
+		due -= (uint64_t) *timing->relativeCycles;
+	}
+	if (nl->frame == GBA_NETLINK_IN_FRAME && due > nl->eventLimit) {
+		mLOG(GBA_SIO, ERROR, "netlink: link event due at %" PRIu64 ", past %" PRIu64, due, nl->eventLimit);
 	}
 
 	/* Due at or after the frame-end tick, this waits for the next frame. */
