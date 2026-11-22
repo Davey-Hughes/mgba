@@ -1214,8 +1214,14 @@ static bool GBASIONetlinkStart(struct GBASIODriver* driver) {
 	uint64_t finish;
 	int32_t cycles;
 
-	/* At an edge only a state load restores a busy SIOCNT, and the state
-	 * books the transfer's end. */
+	/* Without a port no frame ever starts, so frame stays at the edge: let
+	 * mGBA time the transfer, as it does with no driver. */
+	if (!nl->attached) {
+		return true;
+	}
+	/* Attached, the guest runs only inside a frame, so at an edge only a
+	 * state load restores a busy SIOCNT, and the state books the transfer's
+	 * end. */
 	if (nl->frame == GBA_NETLINK_AT_EDGE) {
 		return false;
 	}
