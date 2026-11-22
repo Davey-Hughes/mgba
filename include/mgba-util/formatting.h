@@ -29,6 +29,7 @@ float strtof_u(const char* restrict str, char** restrict end);
 
 #ifndef HAVE_LOCALTIME_R
 struct tm* localtime_r(const time_t* timep, struct tm* result);
+struct tm* gmtime_r(const time_t* timep, struct tm* result);
 #endif
 
 CXX_GUARD_END

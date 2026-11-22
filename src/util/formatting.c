@@ -84,4 +84,17 @@ struct tm* localtime_r(const time_t* t, struct tm* date) {
 	return 0;
 #endif
 }
+
+struct tm* gmtime_r(const time_t* t, struct tm* date) {
+#ifdef _WIN32
+	gmtime_s(date, t);
+	return date;
+#elif defined(PSP2)
+	extern struct tm* sceKernelLibcGmtime_r(const time_t* t, struct tm* date);
+	return sceKernelLibcGmtime_r(t, date);
+#else
+#warning gmtime_r not emulated on this platform
+	return 0;
+#endif
+}
 #endif

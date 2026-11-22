@@ -23,6 +23,7 @@
 #include <mgba/gba/interface.h>
 #include <mgba/internal/gba/gba.h>
 #endif
+#include <mgba-util/formatting.h>
 #include <mgba-util/memory.h>
 #include <mgba-util/vfs.h>
 
@@ -64,6 +65,11 @@ static void _updateRotation(struct mRotationSource* source);
 static int32_t _readTiltX(struct mRotationSource* source);
 static int32_t _readTiltY(struct mRotationSource* source);
 static int32_t _readGyroZ(struct mRotationSource* source);
+static void _initCalendarClock(void);
+static int64_t _emulatedMs(void);
+static time_t _calendarClockTime(struct mRTCSource* source);
+static void _calendarClockSerialize(struct mRTCSource* source, struct mStateExtdataItem* item);
+static bool _calendarClockDeserialize(struct mRTCSource* source, const struct mStateExtdataItem* item);
 
 static struct mCore* core;
 static mColor* outputBuffer = NULL;
@@ -104,6 +110,11 @@ static bool audioLowPassEnabled = false;
 static int32_t audioLowPassRange = 0;
 static int32_t audioLowPassLeftPrev = 0;
 static int32_t audioLowPassRightPrev = 0;
+static struct mRTCSource calendarClock;
+static bool calendarTimeAvailable;
+// Local time at load in seconds, and emulated time run before resets in ms
+static int64_t calendarStart;
+static int64_t calendarCarriedMs;
 
 static const int keymap[] = {
 	RETRO_DEVICE_ID_JOYPAD_A,
@@ -837,6 +848,12 @@ static void _setupMaps(struct mCore* core) {
 }
 
 void retro_reset(void) {
+#ifdef M_CORE_GBA
+	if (core->platform(core) == mPLATFORM_GBA) {
+		// The frame counter restarts at a reset; a battery clock does not
+		calendarCarriedMs += _emulatedMs();
+	}
+#endif
 	core->reset(core);
 	mRumbleIntegratorReset(&rumble);
 	_setupMaps(core);
@@ -937,6 +954,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	if (core->platform(core) == mPLATFORM_GBA) {
 		core->setPeripheral(core, mPERIPH_GBA_LUMINANCE, &lux);
 		biosName = "gba_bios.bin";
+		_initCalendarClock();
 
 	}
 #endif
@@ -1042,6 +1060,12 @@ bool retro_unserialize(const void* data, size_t size) {
 	struct VFile* vfm = VFileFromConstMemory(data, size);
 	bool success = mCoreLoadStateNamed(core, vfm, SAVESTATE_RTC);
 	vfm->close(vfm);
+#ifdef M_CORE_GBA
+	// A state without the calendar clock's record turns it off
+	if (core->platform(core) == mPLATFORM_GBA && core->rtc.override != RTC_CUSTOM_START) {
+		mCoreSetRTC(core, &calendarClock);
+	}
+#endif
 	return success;
 }
 
@@ -1411,4 +1435,75 @@ static int32_t _readTiltY(struct mRotationSource* source) {
 static int32_t _readGyroZ(struct mRotationSource* source) {
 	UNUSED(source);
 	return gyroZ;
+}
+
+static int64_t _hostLocalTime(void) {
+	time_t t = time(0);
+	struct tm date;
+	localtime_r(&t, &date);
+	return t + date.tm_gmtoff;
+}
+
+static void _initCalendarClock(void) {
+	struct retro_calendar_time_interface calendar = {
+		.interface_version = RETRO_CALENDAR_TIME_INTERFACE_VERSION
+	};
+	struct retro_calendar_time now;
+	calendarTimeAvailable = false;
+	if (environCallback(RETRO_ENVIRONMENT_GET_CALENDAR_TIME_INTERFACE, &calendar) && calendar.interface_version) {
+		if (calendar.get_current_time && calendar.get_current_time(&now)) {
+			calendarTimeAvailable = true;
+		} else if (calendar.get_start_time && calendar.get_start_time(&now)) {
+			calendarTimeAvailable = true;
+		}
+	}
+	if (calendarTimeAvailable) {
+		calendarStart = now.sec + now.utc_offset;
+	} else {
+		calendarStart = _hostLocalTime();
+	}
+	calendarCarriedMs = 0;
+	calendarClock.sample = NULL;
+	calendarClock.unixTime = _calendarClockTime;
+	calendarClock.serialize = _calendarClockSerialize;
+	calendarClock.deserialize = _calendarClockDeserialize;
+	mCoreSetRTC(core, &calendarClock);
+}
+
+static int64_t _emulatedMs(void) {
+	return core->frameCounter(core) * (core->frameCycles(core) * 1000LL) / core->frequency(core);
+}
+
+static time_t _calendarClockTime(struct mRTCSource* source) {
+	UNUSED(source);
+	if (!calendarTimeAvailable) {
+		return _hostLocalTime();
+	}
+	return calendarStart + (calendarCarriedMs + _emulatedMs()) / 1000;
+}
+
+struct CalendarClockState {
+	int64_t start;
+	int64_t carriedMs;
+};
+
+static void _calendarClockSerialize(struct mRTCSource* source, struct mStateExtdataItem* item) {
+	UNUSED(source);
+	struct CalendarClockState* state = malloc(sizeof(*state));
+	STORE_64LE(calendarStart, 0, &state->start);
+	STORE_64LE(calendarCarriedMs, 0, &state->carriedMs);
+	item->size = sizeof(*state);
+	item->data = state;
+	item->clean = free;
+}
+
+static bool _calendarClockDeserialize(struct mRTCSource* source, const struct mStateExtdataItem* item) {
+	UNUSED(source);
+	const struct CalendarClockState* state = item->data;
+	if (!state || item->size != (ssize_t) sizeof(*state)) {
+		return false;
+	}
+	LOAD_64LE(calendarStart, 0, &state->start);
+	LOAD_64LE(calendarCarriedMs, 0, &state->carriedMs);
+	return true;
 }

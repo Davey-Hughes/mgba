@@ -312,7 +312,12 @@ void _rtcUpdateClock(struct GBACartridgeHardware* hw) {
 	t -= hw->rtc.offset;
 
 	struct tm date;
+#ifdef __LIBRETRO__
+	// The libretro core's RTC source already gives local time
+	gmtime_r(&t, &date);
+#else
 	localtime_r(&t, &date);
+#endif
 	hw->rtc.time[0] = _rtcBCD(date.tm_year - 100);
 	hw->rtc.time[1] = _rtcBCD(date.tm_mon + 1);
 	hw->rtc.time[2] = _rtcBCD(date.tm_mday);
