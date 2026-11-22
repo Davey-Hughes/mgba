@@ -1476,6 +1476,7 @@ static size_t _findLinkedRecord(const uint8_t* state, size_t size) {
 }
 
 static bool _linkedRecordValid(const uint8_t* record, size_t size) {
+	struct mAudioBuffer* buffer = core->getAudioBuffer(core);
 	uint32_t version;
 	uint32_t capacity;
 	uint32_t samples;
@@ -1485,9 +1486,10 @@ static bool _linkedRecordValid(const uint8_t* record, size_t size) {
 	LOAD_32LE(version, 0, record);
 	LOAD_32LE(capacity, 8, record);
 	LOAD_32LE(samples, 12, record);
-	return version == LINKED_RECORD_VERSION &&
-	       size == LINKED_RECORD_HEAD + LINKED_PICTURES_SIZE + capacity * 2 * sizeof(int16_t) + LINKED_TRAILER_SIZE &&
-	       samples <= capacity && samples <= mAudioBufferCapacity(core->getAudioBuffer(core));
+	// Capacity is bounded first, so the audio area's size cannot wrap
+	return version == LINKED_RECORD_VERSION && capacity <= mAudioBufferCapacity(buffer) &&
+	       size == LINKED_RECORD_HEAD + LINKED_PICTURES_SIZE + (size_t) capacity * buffer->channels * sizeof(int16_t) + LINKED_TRAILER_SIZE &&
+	       samples <= capacity;
 }
 
 static void _loadLinkedRecord(const uint8_t* record) {
