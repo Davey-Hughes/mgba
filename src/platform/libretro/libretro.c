@@ -22,6 +22,7 @@
 #include <mgba/gba/core.h>
 #include <mgba/gba/interface.h>
 #include <mgba/internal/gba/gba.h>
+#include <mgba/internal/gba/serialize.h>
 #endif
 #include <mgba-util/formatting.h>
 #include <mgba-util/memory.h>
@@ -41,6 +42,20 @@
 #define VIDEO_HEIGHT_MAX 224
 #define VIDEO_BUFF_SIZE  (VIDEO_WIDTH_MAX * VIDEO_HEIGHT_MAX * sizeof(mColor))
 
+/* While a port is attached a state ends with this record, then its size and
+ * LINKED_RECORD_MAGIC: the level of each tone channel and the frequencies
+ * of the first three, the picture being drawn, the one shown and the audio
+ * the core has made that retro_run has not taken. A frame edge falls
+ * mid-picture, the next frame draws over the shown picture, keeping its
+ * lines below the edge, and mGBA's state leaves the levels and the
+ * frequencies out. */
+#define LINKED_RECORD_MAGIC 0x564B4E4C
+#define LINKED_RECORD_VERSION 1
+#define LINKED_RECORD_HEAD 28
+#define LINKED_PICTURE_SIZE (VIDEO_WIDTH_MAX * GBA_VIDEO_VERTICAL_PIXELS * sizeof(mColor))
+#define LINKED_PICTURES_SIZE (2 * LINKED_PICTURE_SIZE)
+#define LINKED_TRAILER_SIZE 8
+
 static retro_environment_t environCallback;
 static retro_video_refresh_t videoCallback;
 static retro_audio_sample_batch_t audioCallback;
@@ -56,6 +71,12 @@ static void GBARetroLog(struct mLogger* logger, int category, enum mLogLevel lev
 static void _postAudioBuffer(struct mAVStream*, struct mAudioBuffer*);
 static void _audioRateChanged(struct mAVStream*, unsigned rate);
 static void _swapLinkedBuffers(void* context);
+static size_t _linkedRecordSize(void);
+static void _saveLinkedRecord(uint8_t* record);
+static size_t _findLinkedRecord(const uint8_t* state, size_t size);
+static bool _linkedRecordValid(const uint8_t* record, size_t size);
+static void _loadLinkedRecord(const uint8_t* record);
+static void _resetLinkedRecord(void);
 static void _setRumble(struct mRumbleIntegrator*, float level);
 static uint8_t _readLux(struct GBALuminanceSource* lux);
 static void _updateLux(struct GBALuminanceSource* lux);
@@ -1112,7 +1133,7 @@ size_t retro_serialize_size(void) {
 	mCoreSaveStateNamed(core, vfm, SAVESTATE_SAVEDATA | SAVESTATE_RTC);
 	size_t size = vfm->size(vfm);
 	vfm->close(vfm);
-	return size;
+	return size + _linkedRecordSize();
 }
 
 bool retro_serialize(void* data, size_t size) {
@@ -1121,15 +1142,19 @@ bool retro_serialize(void* data, size_t size) {
 	}
 	struct VFile* vfm = VFileMemChunk(NULL, 0);
 	mCoreSaveStateNamed(core, vfm, SAVESTATE_SAVEDATA | SAVESTATE_RTC);
-	if ((ssize_t) size > vfm->size(vfm)) {
-		size = vfm->size(vfm);
-	} else if ((ssize_t) size < vfm->size(vfm)) {
+	size_t recordSize = _linkedRecordSize();
+	if ((ssize_t) size > vfm->size(vfm) + (ssize_t) recordSize) {
+		size = vfm->size(vfm) + recordSize;
+	} else if ((ssize_t) size < vfm->size(vfm) + (ssize_t) recordSize) {
 		vfm->close(vfm);
 		return false;
 	}
 	vfm->seek(vfm, 0, SEEK_SET);
-	vfm->read(vfm, data, size);
+	vfm->read(vfm, data, size - recordSize);
 	vfm->close(vfm);
+	if (recordSize) {
+		_saveLinkedRecord((uint8_t*) data + size - recordSize);
+	}
 	return true;
 }
 
@@ -1137,10 +1162,48 @@ bool retro_unserialize(const void* data, size_t size) {
 	if (deferredSetup) {
 		_doDeferredSetup();
 	}
-	struct VFile* vfm = VFileFromConstMemory(data, size);
+	size_t recordSize = _findLinkedRecord(data, size);
+	const uint8_t* record = (const uint8_t*) data + size - recordSize;
+	bool linked = _linkedRecordSize() > 0;
+	bool hasBlock = false;
+	struct VFile* vfm = VFileFromConstMemory(data, size - recordSize);
+#ifdef M_CORE_GBA
+	// A state this core cannot take is refused before anything is loaded
+	if (linked) {
+		struct mStateExtdata extdata;
+		struct mStateExtdataItem item;
+		bool valid = !recordSize || _linkedRecordValid(record, recordSize);
+		mStateExtdataInit(&extdata);
+		if (mCoreExtractExtdata(core, vfm, &extdata) &&
+		    mStateExtdataGet(&extdata, EXTDATA_SUBSYSTEM_START + GBA_SUBSYSTEM_SIO_DRIVER, &item) &&
+		    item.data && (size_t) item.size > sizeof(uint32_t)) {
+			uint32_t type;
+			LOAD_32LE(type, 0, item.data);
+			if (type == GBA_NETLINK_DRIVER_ID) {
+				hasBlock = true;
+				valid = valid && GBASIONetlinkStateValid((const uint8_t*) item.data + sizeof(type), item.size - sizeof(type));
+			}
+		}
+		mStateExtdataDeinit(&extdata);
+		if (!valid) {
+			vfm->close(vfm);
+			return false;
+		}
+	}
+#endif
 	bool success = mCoreLoadStateNamed(core, vfm, SAVESTATE_RTC);
 	vfm->close(vfm);
 #ifdef M_CORE_GBA
+	if (linked && success) {
+		if (!hasBlock) {
+			GBASIONetlinkForget(&netlink);
+		}
+		if (recordSize) {
+			_loadLinkedRecord(record);
+		} else {
+			_resetLinkedRecord();
+		}
+	}
 	// A state without the calendar clock's record turns it off
 	if (core->platform(core) == mPLATFORM_GBA && core->rtc.override != RTC_CUSTOM_START) {
 		mCoreSetRTC(core, &calendarClock);
@@ -1359,6 +1422,105 @@ static void _swapLinkedBuffers(void* context) {
 	drawingBuffer = shownBuffer;
 	shownBuffer = finished;
 	core->setVideoBuffer(core, drawingBuffer, VIDEO_WIDTH_MAX);
+}
+
+static size_t _linkedRecordSize(void) {
+	if (!linkedBuffer || !GBASIONetlinkAttached(&netlink)) {
+		return 0;
+	}
+	struct mAudioBuffer* buffer = core->getAudioBuffer(core);
+	return LINKED_RECORD_HEAD + LINKED_PICTURES_SIZE +
+	       mAudioBufferCapacity(buffer) * buffer->channels * sizeof(int16_t) + LINKED_TRAILER_SIZE;
+}
+
+// Leftover samples are kept at the front of a fixed area, so the size stays put
+static void _saveLinkedRecord(uint8_t* record) {
+	struct mAudioBuffer* buffer = core->getAudioBuffer(core);
+	size_t capacity = mAudioBufferCapacity(buffer);
+	size_t size = _linkedRecordSize() - LINKED_TRAILER_SIZE;
+	uint32_t average;
+	memcpy(&average, &audioSamplesPerFrameAvg, sizeof(average));
+	memset(record, 0, size);
+	STORE_32LE(LINKED_RECORD_VERSION, 0, record);
+	STORE_32LE(average, 4, record);
+	STORE_32LE(capacity, 8, record);
+	STORE_32LE(mAudioBufferAvailable(buffer), 12, record);
+	struct GBAudio* psg = &((struct GBA*) core->board)->audio.psg;
+	record[16] = (uint8_t) psg->ch1.sample;
+	record[17] = (uint8_t) psg->ch2.sample;
+	record[18] = (uint8_t) psg->ch3.sample;
+	record[19] = (uint8_t) psg->ch4.sample;
+	STORE_16LE(psg->ch1.control.frequency, 20, record);
+	STORE_16LE(psg->ch2.control.frequency, 22, record);
+	STORE_16LE(psg->ch3.rate, 24, record);
+	memcpy(&record[LINKED_RECORD_HEAD], drawingBuffer, LINKED_PICTURE_SIZE);
+	memcpy(&record[LINKED_RECORD_HEAD + LINKED_PICTURE_SIZE], shownBuffer, LINKED_PICTURE_SIZE);
+	mAudioBufferDump(buffer, (int16_t*) &record[LINKED_RECORD_HEAD + LINKED_PICTURES_SIZE], mAudioBufferAvailable(buffer), 0);
+	STORE_32LE(size, size, record);
+	STORE_32LE(LINKED_RECORD_MAGIC, size + 4, record);
+}
+
+// The record's size with its trailer, or 0 for a state without one
+static size_t _findLinkedRecord(const uint8_t* state, size_t size) {
+	uint32_t magic;
+	uint32_t recordSize;
+	if (size < LINKED_TRAILER_SIZE) {
+		return 0;
+	}
+	LOAD_32LE(recordSize, size - LINKED_TRAILER_SIZE, state);
+	LOAD_32LE(magic, size - 4, state);
+	if (magic != LINKED_RECORD_MAGIC || recordSize > size - LINKED_TRAILER_SIZE) {
+		return 0;
+	}
+	return recordSize + LINKED_TRAILER_SIZE;
+}
+
+static bool _linkedRecordValid(const uint8_t* record, size_t size) {
+	uint32_t version;
+	uint32_t capacity;
+	uint32_t samples;
+	if (size < LINKED_RECORD_HEAD + LINKED_PICTURES_SIZE + LINKED_TRAILER_SIZE) {
+		return false;
+	}
+	LOAD_32LE(version, 0, record);
+	LOAD_32LE(capacity, 8, record);
+	LOAD_32LE(samples, 12, record);
+	return version == LINKED_RECORD_VERSION &&
+	       size == LINKED_RECORD_HEAD + LINKED_PICTURES_SIZE + capacity * 2 * sizeof(int16_t) + LINKED_TRAILER_SIZE &&
+	       samples <= capacity && samples <= mAudioBufferCapacity(core->getAudioBuffer(core));
+}
+
+static void _loadLinkedRecord(const uint8_t* record) {
+	struct mAudioBuffer* buffer = core->getAudioBuffer(core);
+	uint32_t average;
+	uint32_t samples;
+	LOAD_32LE(average, 4, record);
+	LOAD_32LE(samples, 12, record);
+	struct GBAudio* psg = &((struct GBA*) core->board)->audio.psg;
+	psg->ch1.sample = (int8_t) record[16];
+	psg->ch2.sample = (int8_t) record[17];
+	psg->ch3.sample = (int8_t) record[18];
+	psg->ch4.sample = (int8_t) record[19];
+	LOAD_16LE(psg->ch1.control.frequency, 20, record);
+	LOAD_16LE(psg->ch2.control.frequency, 22, record);
+	LOAD_16LE(psg->ch3.rate, 24, record);
+	memcpy(drawingBuffer, &record[LINKED_RECORD_HEAD], LINKED_PICTURE_SIZE);
+	memcpy(shownBuffer, &record[LINKED_RECORD_HEAD + LINKED_PICTURE_SIZE], LINKED_PICTURE_SIZE);
+	mAudioBufferClear(buffer);
+	mAudioBufferWrite(buffer, (const int16_t*) &record[LINKED_RECORD_HEAD + LINKED_PICTURES_SIZE], samples);
+	memcpy(&audioSamplesPerFrameAvg, &average, sizeof(average));
+}
+
+// As a new process loads a state: black pictures, no audio carried
+static void _resetLinkedRecord(void) {
+	memset(outputBuffer, 0, VIDEO_BUFF_SIZE);
+	memset(linkedBuffer, 0, VIDEO_BUFF_SIZE);
+	drawingBuffer = outputBuffer;
+	shownBuffer = linkedBuffer;
+	core->setVideoBuffer(core, drawingBuffer, VIDEO_WIDTH_MAX);
+	mAudioBufferClear(core->getAudioBuffer(core));
+	audioSamplesPerFrameAvg = (float) (size_t) ((float) core->audioSampleRate(core) * (float) core->frameCycles(core) /
+	                                            (float) core->frequency(core));
 }
 
 static void _audioRateChanged(struct mAVStream* stream, unsigned rate) {

@@ -196,6 +196,15 @@ struct GBASIONetlink {
 void GBASIONetlinkCreate(struct GBASIONetlink*, const struct retro_link_interface* link, unsigned port);
 void GBASIONetlinkDestroy(struct GBASIONetlink*);
 
+/* The driver's id on its block in a save state. */
+#define GBA_NETLINK_DRIVER_ID 0x4B4E4C4E
+/* Whether a block saved by this driver, after its id, is one it can load. */
+bool GBASIONetlinkStateValid(const void* state, size_t size);
+/* A state with no block for this driver was loaded while a port is
+ * attached: the link keeps its ticks and forgets the frame edge, any
+ * transfer and what its peers sent. */
+void GBASIONetlinkForget(struct GBASIONetlink*);
+
 /* While a port is attached, retro_run calls GBASIONetlinkFrameStart, runs the
  * core until GBASIONetlinkFrameDone, then calls GBASIONetlinkFrameEnd. */
 bool GBASIONetlinkAttached(const struct GBASIONetlink*);

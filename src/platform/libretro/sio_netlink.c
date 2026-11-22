@@ -214,6 +214,58 @@ static uint32_t _read32(const uint8_t* p) {
 	return (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
 }
 
+/* The driver's block in a save state, little-endian: the version, then the
+ * fields in the order GBASIONetlinkSaveState writes them. The queue and the
+ * held list take their whole length, so the block's size is fixed. */
+#define STATE_VERSION 1
+#define STATE_ENTRY_SIZE (8 + 4 + NL_MSG_SIZE)
+#define STATE_HEAD_SIZE 201
+#define STATE_QUEUE_OFFSET STATE_HEAD_SIZE
+#define STATE_HELD_OFFSET (STATE_QUEUE_OFFSET + 4 + GBA_NETLINK_MAX_QUEUED * STATE_ENTRY_SIZE)
+#define STATE_SIZE (STATE_HELD_OFFSET + 4 + GBA_NETLINK_MAX_HELD * STATE_ENTRY_SIZE)
+#define STATE_BOOKED_LINK 1
+#define STATE_BOOKED_QUEUE 2
+#define STATE_BOOKED_COMPLETE 4
+
+static void _put8(uint8_t** p, uint8_t v) {
+	*(*p)++ = v;
+}
+
+static void _put16(uint8_t** p, uint16_t v) {
+	_put8(p, v & 0xFF);
+	_put8(p, v >> 8);
+}
+
+static void _put32(uint8_t** p, uint32_t v) {
+	_write32(*p, v);
+	*p += 4;
+}
+
+static void _put64(uint8_t** p, uint64_t v) {
+	_put32(p, (uint32_t) v);
+	_put32(p, (uint32_t) (v >> 32));
+}
+
+static uint8_t _take8(const uint8_t** p) {
+	return *(*p)++;
+}
+
+static uint16_t _take16(const uint8_t** p) {
+	uint16_t v = _take8(p);
+	return v | (uint16_t) (_take8(p) << 8);
+}
+
+static uint32_t _take32(const uint8_t** p) {
+	uint32_t v = _read32(*p);
+	*p += 4;
+	return v;
+}
+
+static uint64_t _take64(const uint8_t** p) {
+	uint64_t v = _take32(p);
+	return v | ((uint64_t) _take32(p) << 32);
+}
+
 static bool GBASIONetlinkInit(struct GBASIODriver* driver);
 static void GBASIONetlinkDeinit(struct GBASIODriver* driver);
 static void GBASIONetlinkReset(struct GBASIODriver* driver);
@@ -227,6 +279,9 @@ static bool GBASIONetlinkStart(struct GBASIODriver* driver);
 static void GBASIONetlinkFinishMultiplayer(struct GBASIODriver* driver, uint16_t data[4]);
 static uint8_t GBASIONetlinkFinishNormal8(struct GBASIODriver* driver);
 static uint32_t GBASIONetlinkFinishNormal32(struct GBASIODriver* driver);
+static uint32_t GBASIONetlinkDriverId(const struct GBASIODriver* driver);
+static bool GBASIONetlinkLoadState(struct GBASIODriver* driver, const void* state, size_t size);
+static void GBASIONetlinkSaveState(struct GBASIODriver* driver, void** state, size_t* size);
 static void _netlinkEvent(struct mTiming* timing, void* context, uint32_t cyclesLate);
 static void _frameEndEvent(struct mTiming* timing, void* context, uint32_t cyclesLate);
 static void _queueEvent(struct mTiming* timing, void* context, uint32_t cyclesLate);
@@ -351,7 +406,8 @@ static void _storeWord(struct GBASIONetlink* nl, unsigned index, uint32_t word) 
 	nl->received |= 1u << index;
 }
 
-static void _refreshPeers(struct GBASIONetlink* nl) {
+/* Reads the membership; true when it changed. */
+static bool _readPeers(struct GBASIONetlink* nl) {
 	unsigned was = nl->peers;
 	/* And who this machine WAS, which moves without the count moving.
 	 *
@@ -365,10 +421,7 @@ static void _refreshPeers(struct GBASIONetlink* nl) {
 	if (id < 0) {
 		nl->selfId = 0;
 		nl->peers = 0;
-		if (was != 0) {
-			_peersChanged(nl);
-		}
-		return;
+		return was != 0;
 	}
 	nl->selfId = id;
 	nl->peers = count;
@@ -397,7 +450,11 @@ static void _refreshPeers(struct GBASIONetlink* nl) {
 	 *   describe the wrong machines until each of them happens to speak again.
 	 *   _peersChanged forgets them and asks everyone to say it all again, which
 	 *   is precisely the repair a renumber needs. */
-	if (nl->peers != was || nl->selfId != was_id) {
+	return nl->peers != was || nl->selfId != was_id;
+}
+
+static void _refreshPeers(struct GBASIONetlink* nl) {
+	if (_readPeers(nl)) {
 		_peersChanged(nl);
 	}
 }
@@ -922,6 +979,9 @@ void GBASIONetlinkCreate(struct GBASIONetlink* nl, const struct retro_link_inter
 	nl->d.finishMultiplayer = GBASIONetlinkFinishMultiplayer;
 	nl->d.finishNormal8 = GBASIONetlinkFinishNormal8;
 	nl->d.finishNormal32 = GBASIONetlinkFinishNormal32;
+	nl->d.driverId = GBASIONetlinkDriverId;
+	nl->d.loadState = GBASIONetlinkLoadState;
+	nl->d.saveState = GBASIONetlinkSaveState;
 
 	nl->event.context = nl;
 	nl->event.name = "GBA SIO Netlink";
@@ -1154,9 +1214,10 @@ static bool GBASIONetlinkStart(struct GBASIODriver* driver) {
 	uint64_t finish;
 	int32_t cycles;
 
-	/* Only the running game starts a transfer, and it runs only in a frame. */
+	/* At an edge only a state load restores a busy SIOCNT, and the state
+	 * books the transfer's end. */
 	if (nl->frame == GBA_NETLINK_AT_EDGE) {
-		_outsideFrame("transfer start");
+		return false;
 	}
 	_refreshPeers(nl);
 
@@ -1348,6 +1409,281 @@ static uint32_t GBASIONetlinkFinishNormal32(struct GBASIODriver* driver) {
 	nl->transferActive = false;
 	nl->received = 0;
 	return data;
+}
+
+static uint32_t GBASIONetlinkDriverId(const struct GBASIODriver* driver) {
+	UNUSED(driver);
+	return GBA_NETLINK_DRIVER_ID;
+}
+
+bool GBASIONetlinkStateValid(const void* state, size_t size) {
+	const uint8_t* block = state;
+	return size == STATE_SIZE && _read32(block) == STATE_VERSION &&
+	       _read32(&block[STATE_QUEUE_OFFSET]) <= GBA_NETLINK_MAX_QUEUED &&
+	       _read32(&block[STATE_HELD_OFFSET]) <= GBA_NETLINK_MAX_HELD;
+}
+
+/* States are taken at frame edges, so the frame-end event is never saved,
+ * and neither are the grant and the last local tick reported, which the
+ * next frame-start advance sets again. Nothing here calls the port or books
+ * an event. */
+static void GBASIONetlinkSaveState(struct GBASIODriver* driver, void** state, size_t* size) {
+	struct GBASIONetlink* nl = (struct GBASIONetlink*) driver;
+	struct mTiming* timing = &driver->p->p->timing;
+	uint32_t booked = 0;
+	uint8_t* block;
+	uint8_t* p;
+	unsigned i;
+
+	*state = NULL;
+	*size = 0;
+	if (!nl->attached) {
+		return;
+	}
+	block = calloc(1, STATE_SIZE);
+	if (!block) {
+		return;
+	}
+	p = block;
+	_put32(&p, STATE_VERSION);
+	_put64(&p, nl->nowBase);
+	_put32(&p, (uint32_t) nl->lastRaw);
+	_put8(&p, nl->haveRaw);
+	_put64(&p, nl->frameEdge);
+	_put8(&p, nl->frameEdgeKnown);
+	_put64(&p, nl->publishedSafeUntil);
+	_put64(&p, nl->syncGrain);
+	_put32(&p, (uint32_t) nl->mode);
+	/* The membership the state was saved under, compared on a load. */
+	_put32(&p, (uint32_t) nl->selfId);
+	_put32(&p, nl->peers);
+	_put8(&p, nl->lines);
+	_put8(&p, nl->linesPublished);
+	_put8(&p, nl->transferActive);
+	_put8(&p, nl->pendingStart);
+	_put64(&p, nl->pendingTick);
+	_put64(&p, nl->finishTick);
+	_put64(&p, nl->wordReadyTick);
+	_put64(&p, nl->activeUntil);
+	_put32(&p, nl->received);
+	for (i = 0; i < MAX_GBAS; ++i) {
+		_put16(&p, nl->multiData[i]);
+	}
+	for (i = 0; i < MAX_GBAS; ++i) {
+		_put32(&p, nl->normalData[i]);
+	}
+	for (i = 0; i < MAX_GBAS; ++i) {
+		_put32(&p, (uint32_t) nl->peerModes[i]);
+	}
+	_put32(&p, nl->peerModesSeen);
+	for (i = 0; i < MAX_GBAS; ++i) {
+		_put8(&p, nl->peerLines[i]);
+	}
+	_put32(&p, nl->peerLinesSeen);
+	_put32(&p, nl->peerModeAcks);
+	_put32(&p, nl->peerLineAcks);
+	_put32(&p, nl->peerCartridges);
+	_put32(&p, nl->peerCartridgesSeen);
+	_put32(&p, nl->peerMultibootReady);
+	_put8(&p, nl->multibootReady);
+	_put32(&p, nl->stateGeneration);
+	_put64(&p, nl->nextStateAnnounce);
+	/* A load sets these through the driver before its block is read, and
+	 * mGBA's state leaves out the word a child or a normal-mode unit sends. */
+	_put16(&p, driver->p->rcnt);
+	_put16(&p, driver->p->siocnt);
+	_put16(&p, driver->p->p->memory.io[GBA_REG(SIOMLT_SEND)]);
+	/* The cycles until each event falls due; one may be overdue. */
+	if (mTimingIsScheduled(timing, &nl->event)) {
+		booked |= STATE_BOOKED_LINK;
+	}
+	if (mTimingIsScheduled(timing, &nl->queueEvent)) {
+		booked |= STATE_BOOKED_QUEUE;
+	}
+	if (mTimingIsScheduled(timing, &driver->p->completeEvent)) {
+		booked |= STATE_BOOKED_COMPLETE;
+	}
+	_put32(&p, booked);
+	_put32(&p, (booked & STATE_BOOKED_LINK) ? (uint32_t) mTimingUntil(timing, &nl->event) : 0);
+	_put32(&p, (booked & STATE_BOOKED_QUEUE) ? (uint32_t) mTimingUntil(timing, &nl->queueEvent) : 0);
+	/* mGBA saves this one booked or not, so its tick is kept either way. */
+	_put32(&p, (uint32_t) mTimingUntil(timing, &driver->p->completeEvent));
+	if (p - block != STATE_QUEUE_OFFSET) {
+		mLOG(GBA_SIO, ERROR, "netlink: state head is %i bytes, not %i", (int) (p - block), STATE_QUEUE_OFFSET);
+	}
+
+	_put32(&p, nl->queueCount);
+	for (i = 0; i < nl->queueCount; ++i) {
+		_put64(&p, nl->queue[i].tick);
+		_put32(&p, nl->queue[i].from);
+		memcpy(p, nl->queue[i].message, NL_MSG_SIZE);
+		p += NL_MSG_SIZE;
+	}
+	p = &block[STATE_HELD_OFFSET];
+	_put32(&p, nl->heldCount);
+	for (i = 0; i < nl->heldCount; ++i) {
+		_put64(&p, nl->held[i].tick);
+		_put32(&p, nl->held[i].to);
+		memcpy(p, nl->held[i].message, NL_MSG_SIZE);
+		p += NL_MSG_SIZE;
+	}
+
+	*state = block;
+	*size = STATE_SIZE;
+}
+
+static void _bookSaved(struct mTiming* timing, struct mTimingEvent* event, bool booked, int32_t until) {
+	mTimingDeschedule(timing, event);
+	if (booked) {
+		mTimingSchedule(timing, event, until);
+	}
+}
+
+/* Called after the machine's own state is loaded, which may have called the
+ * driver: every saved field, the queue and the held list replace what is
+ * there. */
+static bool GBASIONetlinkLoadState(struct GBASIODriver* driver, const void* state, size_t size) {
+	struct GBASIONetlink* nl = (struct GBASIONetlink*) driver;
+	struct mTiming* timing = &driver->p->p->timing;
+	const uint8_t* block = state;
+	const uint8_t* p;
+	uint32_t booked;
+	int32_t linkUntil;
+	int32_t queueUntil;
+	int32_t completeUntil;
+	unsigned i;
+
+	if (!GBASIONetlinkStateValid(state, size)) {
+		return false;
+	}
+	if (!nl->attached) {
+		return true;
+	}
+	p = &block[4];
+	nl->nowBase = _take64(&p);
+	nl->lastRaw = (int32_t) _take32(&p);
+	nl->haveRaw = _take8(&p);
+	nl->frameEdge = _take64(&p);
+	nl->frameEdgeKnown = _take8(&p);
+	nl->publishedSafeUntil = _take64(&p);
+	nl->syncGrain = _take64(&p);
+	nl->mode = (enum GBASIOMode) (int32_t) _take32(&p);
+	nl->selfId = (int) (int32_t) _take32(&p);
+	nl->peers = _take32(&p);
+	nl->lines = _take8(&p);
+	nl->linesPublished = _take8(&p);
+	nl->transferActive = _take8(&p);
+	nl->pendingStart = _take8(&p);
+	nl->pendingTick = _take64(&p);
+	nl->finishTick = _take64(&p);
+	nl->wordReadyTick = _take64(&p);
+	nl->activeUntil = _take64(&p);
+	nl->received = _take32(&p);
+	for (i = 0; i < MAX_GBAS; ++i) {
+		nl->multiData[i] = _take16(&p);
+	}
+	for (i = 0; i < MAX_GBAS; ++i) {
+		nl->normalData[i] = _take32(&p);
+	}
+	for (i = 0; i < MAX_GBAS; ++i) {
+		nl->peerModes[i] = (enum GBASIOMode) (int32_t) _take32(&p);
+	}
+	nl->peerModesSeen = _take32(&p);
+	for (i = 0; i < MAX_GBAS; ++i) {
+		nl->peerLines[i] = _take8(&p);
+	}
+	nl->peerLinesSeen = _take32(&p);
+	nl->peerModeAcks = _take32(&p);
+	nl->peerLineAcks = _take32(&p);
+	nl->peerCartridges = _take32(&p);
+	nl->peerCartridgesSeen = _take32(&p);
+	nl->peerMultibootReady = _take32(&p);
+	nl->multibootReady = _take8(&p);
+	nl->stateGeneration = _take32(&p);
+	nl->nextStateAnnounce = _take64(&p);
+	driver->p->rcnt = _take16(&p);
+	driver->p->siocnt = _take16(&p);
+	driver->p->p->memory.io[GBA_REG(SIOMLT_SEND)] = _take16(&p);
+	booked = _take32(&p);
+	linkUntil = (int32_t) _take32(&p);
+	queueUntil = (int32_t) _take32(&p);
+	completeUntil = (int32_t) _take32(&p);
+
+	p = &block[STATE_QUEUE_OFFSET];
+	nl->queueCount = _take32(&p);
+	for (i = 0; i < nl->queueCount; ++i) {
+		nl->queue[i].tick = _take64(&p);
+		nl->queue[i].from = _take32(&p);
+		memcpy(nl->queue[i].message, p, NL_MSG_SIZE);
+		p += NL_MSG_SIZE;
+	}
+	p = &block[STATE_HELD_OFFSET];
+	nl->heldCount = _take32(&p);
+	for (i = 0; i < nl->heldCount; ++i) {
+		nl->held[i].tick = _take64(&p);
+		nl->held[i].to = _take32(&p);
+		memcpy(nl->held[i].message, p, NL_MSG_SIZE);
+		p += NL_MSG_SIZE;
+	}
+
+	/* The first advance of the next frame may report any local tick. */
+	nl->frame = GBA_NETLINK_AT_EDGE;
+	nl->reportedLocalKnown = false;
+	nl->grant = RETRO_LINK_UNBOUNDED;
+	nl->eventLimit = RETRO_LINK_UNBOUNDED;
+	mTimingDeschedule(timing, &nl->frameEndEvent);
+	_bookSaved(timing, &nl->event, booked & STATE_BOOKED_LINK, linkUntil);
+	_bookSaved(timing, &nl->queueEvent, booked & STATE_BOOKED_QUEUE, queueUntil);
+	_bookSaved(timing, &driver->p->completeEvent, booked & STATE_BOOKED_COMPLETE, completeUntil);
+	if (!(booked & STATE_BOOKED_COMPLETE)) {
+		driver->p->completeEvent.when = mTimingCurrentTime(timing) + completeUntil;
+	}
+
+	/* Membership is the bus's, not the state's. Each queued message names its
+	 * sender in the membership the state was saved under, and a message
+	 * applied under another would be taken for, or answered to, the wrong
+	 * machine; every peer says it all again instead. */
+	if (_readPeers(nl)) {
+		nl->queueCount = 0;
+		mTimingDeschedule(timing, &nl->queueEvent);
+		_peersChanged(nl);
+	}
+	return true;
+}
+
+void GBASIONetlinkForget(struct GBASIONetlink* nl) {
+	struct mTiming* timing;
+
+	if (!nl->attached) {
+		return;
+	}
+	timing = &nl->d.p->p->timing;
+	nl->transferActive = false;
+	nl->pendingStart = false;
+	nl->wordReadyTick = 0;
+	nl->activeUntil = 0;
+	nl->received = 0;
+	memset(nl->multiData, 0xFF, sizeof(nl->multiData));
+	memset(nl->normalData, 0xFF, sizeof(nl->normalData));
+	nl->queueCount = 0;
+	nl->heldCount = 0;
+	nl->linesPublished = false;
+
+	/* The ticks go on from where they stood, and the edge is taken from
+	 * the clock again at the next frame-start advance. */
+	nl->haveRaw = false;
+	nl->frame = GBA_NETLINK_AT_EDGE;
+	nl->frameEdgeKnown = false;
+	nl->reportedLocalKnown = false;
+	nl->grant = RETRO_LINK_UNBOUNDED;
+	nl->eventLimit = RETRO_LINK_UNBOUNDED;
+	mTimingDeschedule(timing, &nl->frameEndEvent);
+	mTimingDeschedule(timing, &nl->queueEvent);
+
+	_readPeers(nl);
+	_peersChanged(nl);
+	mTimingDeschedule(timing, &nl->event);
+	mTimingSchedule(timing, &nl->event, (int32_t) nl->syncGrain);
 }
 
 static void _netlinkEvent(struct mTiming* timing, void* context, uint32_t cyclesLate) {
