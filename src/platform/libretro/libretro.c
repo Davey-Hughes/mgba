@@ -105,9 +105,9 @@ static const struct retro_link_interface* linkInterface = NULL;
 static struct GBASIONetlink netlink;
 static bool netlinkAttached = false;
 static const struct retro_link_port_info linkPorts[] = {
-	{ 0, "gba-sio", "Link cable", 16777216, 4, 0, 0 },
-	{ 0, NULL, NULL, 0, 0, 0, 0 }
+	{ 0, "gba-sio", "Link cable", 16777216, 4, 0, 0 }
 };
+static const struct retro_link_port_info* const linkPortPtrs[] = { &linkPorts[0], NULL };
 
 /* Whether the player asked for a cable.
  *
@@ -514,7 +514,7 @@ void retro_init(void) {
 	static struct retro_link_interface link;
 	memset(&link, 0, sizeof(link));
 	link.interface_version = RETRO_LINK_INTERFACE_VERSION;
-	link.ports = linkPorts;
+	link.ports = linkPortPtrs;
 	linkInterface = environCallback(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link) ? &link : NULL;
 
 	struct retro_input_descriptor inputDescriptors[] = {
