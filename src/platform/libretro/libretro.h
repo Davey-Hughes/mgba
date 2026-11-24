@@ -4208,7 +4208,10 @@ struct retro_calendar_time_interface
  *   silent member (see \c retro_link_detach_t) from t until that port's
  *   console reaches its first frame edge at or after t. A message sent to it
  *   after that which would land at or after t is dropped; the messages sent
- *   before, and those it sent, stay.
+ *   before, and those it sent, stay. A held console's port may be taken off
+ *   at any moment: each other port sees it go at its own console's first
+ *   frame edge at or after that moment, and the held console when its hold
+ *   ends.
  * - Each port sees a change of its bus's membership at its own console's
  *   first frame edge at or after the change. The frontend records each change
  *   for replay with the frame index, for every console concerned, at which it
