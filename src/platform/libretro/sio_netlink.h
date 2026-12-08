@@ -59,7 +59,8 @@ enum GBASIONetlinkFrame {
  * to live in the frontend and the cores have to reach it through
  * RETRO_ENVIRONMENT_GET_LINK_INTERFACE.
  *
- * Multiplayer AND normal mode are carried; UART and JOY are not.
+ * Multiplayer AND normal mode are carried, and JOY on a port of its own;
+ * UART is not.
  *
  * Normal mode is what single-cartridge play runs over: the host sends a client
  * with no cartridge at all a program to run out of its RAM, in 32-bit words.
@@ -71,7 +72,6 @@ enum GBASIONetlinkFrame {
 struct GBASIONetlink {
 	struct GBASIODriver d;
 	struct mTimingEvent event;
-	struct mTimingEvent joyEvent;
 
 	const struct retro_link_interface* link;
 	unsigned port;
@@ -101,6 +101,17 @@ struct GBASIONetlink {
 	retro_link_port_t *joyHandle;
 	bool joyAttached;
 	unsigned joyPeers;
+	/* This port's index on its bus, which a reply carries. */
+	unsigned joyIndex;
+	/* The port's promise, never lowered, and its latest grant. Both ports
+	 * advance together, and the machine runs to the lower grant. */
+	uint64_t joyPublishedSafeUntil;
+	uint64_t joyGrant;
+	/* The GameCube's commands taken off the bus, in landing order, and the
+	 * event that answers each at its landing tick. */
+	struct mTimingEvent joyQueueEvent;
+	struct GBASIONetlinkQueued joyQueue[GBA_NETLINK_MAX_QUEUED];
+	unsigned joyQueueCount;
 
 	/* Index on the bus. Player 0 owns the clock and is the only one that may
 	 * originate a transfer, matching real hardware. */
@@ -193,13 +204,13 @@ struct GBASIONetlink {
 	bool frameEdgeKnown;
 	uint64_t frameEnd;
 
-	/* The latest grant, and the local tick the latest advance reported, which
-	 * may only go back across a reset. */
+	/* The link cable port's latest grant, and the local tick the latest
+	 * advance reported for both ports, which may only go back across a reset. */
 	uint64_t grant;
 	uint64_t reportedLocal;
 	bool reportedLocalKnown;
-	/* The latest tick the link event may fall due at: the grant, or one cycle
-	 * on when the machine already stands past it. */
+	/* The latest tick the link event may fall due at: the lower grant, or one
+	 * cycle on when the machine already stands past it. */
 	uint64_t eventLimit;
 
 	struct GBASIONetlinkHeldSend held[GBA_NETLINK_MAX_HELD];
