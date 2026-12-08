@@ -447,6 +447,15 @@ void retro_set_environment(retro_environment_t env) {
 
 	bool categoriesSupported;
 	libretro_set_core_options(environCallback, &categoriesSupported);
+
+#ifdef M_CORE_GBA
+	/* A Game Boy Advance with no cartridge is a real machine in a real state: the
+	 * BIOS draws its start-up animation and then waits on the link port for a
+	 * program to be sent to it, which is how single-cartridge multiplayer works.
+	 * Saying so here is what lets a frontend offer it. */
+	bool noGame = true;
+	environCallback(RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME, &noGame);
+#endif
 }
 
 void retro_set_video_refresh(retro_video_refresh_t video) {
@@ -535,8 +544,6 @@ void retro_init(void) {
 	environCallback(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, &inputDescriptors);
 
 	useBitmasks = environCallback(RETRO_ENVIRONMENT_GET_INPUT_BITMASKS, NULL);
-
-	// TODO: RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME when BIOS booting is supported
 
 	rumbleInitDone = false;
 	mRumbleIntegratorInit(&rumble);
@@ -932,27 +939,45 @@ void retro_reset(void) {
 }
 
 bool retro_load_game(const struct retro_game_info* game) {
-	struct VFile* rom;
-	if (game->data) {
-		data = anonymousMemoryMap(game->size);
-		dataSize = game->size;
-		memcpy(data, game->data, game->size);
-		rom = VFileFromMemory(data, game->size);
-#ifdef ENABLE_VFS
-	} else {
+	struct VFile* rom = NULL;
+	if (!game || (!game->data && !game->path)) {
+#ifdef M_CORE_GBA
+		/* Nothing in the machine. There is no ROM to sniff a platform out of, so
+		 * the platform is chosen rather than detected, and Game Boy Advance is
+		 * the only one of the two this can mean: a Game Boy with no cartridge
+		 * shows a checkerboard and halts, while a GBA boots its BIOS and listens
+		 * on the link port for a program to run. */
+		core = GBACoreCreate();
+		if (!core) {
+			return false;
+		}
 		data = NULL;
-		rom = VFileOpen(game->path, O_RDONLY);
+		dataSize = 0;
+#else
+		return false;
 #endif
-	}
-	if (!rom) {
-		return false;
-	}
+	} else {
+		if (game->data) {
+			data = anonymousMemoryMap(game->size);
+			dataSize = game->size;
+			memcpy(data, game->data, game->size);
+			rom = VFileFromMemory(data, game->size);
+#ifdef ENABLE_VFS
+		} else {
+			data = NULL;
+			rom = VFileOpen(game->path, O_RDONLY);
+#endif
+		}
+		if (!rom) {
+			return false;
+		}
 
-	core = mCoreFindVF(rom);
-	if (!core) {
-		rom->close(rom);
-		mappedMemoryFree(data, game->size);
-		return false;
+		core = mCoreFindVF(rom);
+		if (!core) {
+			rom->close(rom);
+			mappedMemoryFree(data, game->size);
+			return false;
+		}
 	}
 	mCoreInitConfig(core, NULL);
 	core->init(core);
@@ -1032,7 +1057,9 @@ bool retro_load_game(const struct retro_game_info* game) {
 	memset(savedata, 0xFF, GBA_SIZE_FLASH1M);
 
 	_reloadSettings();
-	core->loadROM(core, rom);
+	if (rom) {
+		core->loadROM(core, rom);
+	}
 	deferredSetup = true;
 
 	const char* sysDir = 0;
@@ -1086,15 +1113,48 @@ bool retro_load_game(const struct retro_game_info* game) {
 	}
 #endif
 
+	bool haveBios = false;
 #ifdef ENABLE_VFS
-	if (core->opts.useBios && sysDir && biosName) {
+	/* With no cartridge the BIOS is the only code there is, so it is loaded
+	 * whether or not the player asked for it. */
+	if ((core->opts.useBios || !rom) && sysDir && biosName) {
 		snprintf(biosPath, sizeof(biosPath), "%s%s%s", sysDir, PATH_SEP, biosName);
 		struct VFile* bios = VFileOpen(biosPath, O_RDONLY);
 		if (bios) {
-			core->loadBIOS(core, bios, 0);
+			haveBios = core->loadBIOS(core, bios, 0);
 		}
 	}
 #endif
+
+	if (!rom && !haveBios) {
+		/* An empty machine with no BIOS has nothing to run at all. Better to
+		 * refuse than to start something that can only sit at a black screen.
+		 *
+		 * Everything the load set up comes down here, as retro_unload_game
+		 * would take it down, the link port first so that it does not hold its
+		 * place on the bus. The buffers retro_deinit frees are freed too: a
+		 * frontend may offer another game, and its load would overwrite them. */
+		mLOG(STATUS, WARN, "No cartridge and no BIOS: put %s in the system directory", biosName);
+		if (netlinkAttached) {
+			GBASIONetlinkDestroy(&netlink);
+			netlinkAttached = false;
+		}
+		free(linkedBuffer);
+		linkedBuffer = NULL;
+		drawingBuffer = NULL;
+		shownBuffer = NULL;
+		mCoreConfigDeinit(&core->config);
+		core->deinit(core);
+		core = NULL;
+		mappedMemoryFree(savedata, GBA_SIZE_FLASH1M);
+		savedata = 0;
+		free(outputBuffer);
+		outputBuffer = NULL;
+		free(audioSampleBuffer);
+		audioSampleBuffer = NULL;
+		audioSampleBufferSize = 0;
+		return false;
+	}
 
 	core->reset(core);
 	_setupMaps(core);
