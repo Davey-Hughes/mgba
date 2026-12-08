@@ -236,14 +236,18 @@ static uint32_t _read32(const uint8_t* p) {
 }
 
 /* The driver's block in a save state, little-endian: the version, then the
- * fields in the order GBASIONetlinkSaveState writes them. The queue and the
- * held list take their whole length, so the block's size is fixed. */
-#define STATE_VERSION 1
+ * fields in the order GBASIONetlinkSaveState writes them. The queues and the
+ * held list take their whole length, so the block's size is fixed. The
+ * GameCube port's part comes last: its index and peers, promise, grant,
+ * whether its event is booked and the cycles until it, then its queue. */
+#define STATE_VERSION 2
 #define STATE_ENTRY_SIZE (8 + 4 + NL_MSG_SIZE)
 #define STATE_HEAD_SIZE 201
 #define STATE_QUEUE_OFFSET STATE_HEAD_SIZE
 #define STATE_HELD_OFFSET (STATE_QUEUE_OFFSET + 4 + GBA_NETLINK_MAX_QUEUED * STATE_ENTRY_SIZE)
-#define STATE_SIZE (STATE_HELD_OFFSET + 4 + GBA_NETLINK_MAX_HELD * STATE_ENTRY_SIZE)
+#define STATE_JOY_OFFSET (STATE_HELD_OFFSET + 4 + GBA_NETLINK_MAX_HELD * STATE_ENTRY_SIZE)
+#define STATE_JOY_QUEUE_OFFSET (STATE_JOY_OFFSET + 4 + 4 + 8 + 8 + 1 + 4)
+#define STATE_SIZE (STATE_JOY_QUEUE_OFFSET + 4 + GBA_NETLINK_MAX_QUEUED * STATE_ENTRY_SIZE)
 #define STATE_BOOKED_LINK 1
 #define STATE_BOOKED_QUEUE 2
 #define STATE_BOOKED_COMPLETE 4
@@ -482,17 +486,21 @@ static void _refreshPeers(struct GBASIONetlink* nl) {
 }
 
 /* The GameCube port's membership: whether a GameCube is on its lead, and
- * this port's index there, which a reply carries. */
-static void _readJoyPeers(struct GBASIONetlink* nl) {
+ * this port's index there, which a reply carries. Returns whether either
+ * changed. */
+static bool _readJoyPeers(struct GBASIONetlink* nl) {
+	unsigned wasIndex = nl->joyIndex;
+	unsigned wasPeers = nl->joyPeers;
 	unsigned count = 0;
 	int id = nl->joyAttached ? nl->link->peers(nl->joyHandle, &count) : -1;
 	if (id < 0) {
 		nl->joyIndex = 0;
 		nl->joyPeers = 0;
-		return;
+	} else {
+		nl->joyIndex = (unsigned) id;
+		nl->joyPeers = count;
 	}
-	nl->joyIndex = (unsigned) id;
-	nl->joyPeers = count;
+	return nl->joyIndex != wasIndex || nl->joyPeers != wasPeers;
 }
 
 static void _send(struct GBASIONetlink* nl, uint64_t tick, uint8_t type, uint32_t a, uint32_t b) {
@@ -1686,17 +1694,20 @@ bool GBASIONetlinkStateValid(const void* state, size_t size) {
 	const uint8_t* block = state;
 	return size == STATE_SIZE && _read32(block) == STATE_VERSION &&
 	       _read32(&block[STATE_QUEUE_OFFSET]) <= GBA_NETLINK_MAX_QUEUED &&
-	       _read32(&block[STATE_HELD_OFFSET]) <= GBA_NETLINK_MAX_HELD;
+	       _read32(&block[STATE_HELD_OFFSET]) <= GBA_NETLINK_MAX_HELD &&
+	       _read32(&block[STATE_JOY_QUEUE_OFFSET]) <= GBA_NETLINK_MAX_QUEUED;
 }
 
 /* States are taken at frame edges, so the frame-end event is never saved,
- * and neither are the grant and the last local tick reported, which the
- * next frame-start advance sets again. Nothing here calls the port or books
- * an event. */
+ * and neither are the link cable's grant and the last local tick reported,
+ * which the next frame-start advance sets again. The GameCube port's grant
+ * is kept: that advance reckons the port's promise from it. Nothing here
+ * calls the port or books an event. */
 static void GBASIONetlinkSaveState(struct GBASIODriver* driver, void** state, size_t* size) {
 	struct GBASIONetlink* nl = (struct GBASIONetlink*) driver;
 	struct mTiming* timing = &driver->p->p->timing;
 	uint32_t booked = 0;
+	bool joyBooked;
 	uint8_t* block;
 	uint8_t* p;
 	unsigned i;
@@ -1794,6 +1805,22 @@ static void GBASIONetlinkSaveState(struct GBASIODriver* driver, void** state, si
 		p += NL_MSG_SIZE;
 	}
 
+	p = &block[STATE_JOY_OFFSET];
+	_put32(&p, nl->joyIndex);
+	_put32(&p, nl->joyPeers);
+	_put64(&p, nl->joyPublishedSafeUntil);
+	_put64(&p, nl->joyGrant);
+	joyBooked = mTimingIsScheduled(timing, &nl->joyQueueEvent);
+	_put8(&p, joyBooked);
+	_put32(&p, joyBooked ? (uint32_t) mTimingUntil(timing, &nl->joyQueueEvent) : 0);
+	_put32(&p, nl->joyQueueCount);
+	for (i = 0; i < nl->joyQueueCount; ++i) {
+		_put64(&p, nl->joyQueue[i].tick);
+		_put32(&p, nl->joyQueue[i].from);
+		memcpy(p, nl->joyQueue[i].message, NL_MSG_SIZE);
+		p += NL_MSG_SIZE;
+	}
+
 	*state = block;
 	*size = STATE_SIZE;
 }
@@ -1806,7 +1833,7 @@ static void _bookSaved(struct mTiming* timing, struct mTimingEvent* event, bool 
 }
 
 /* Called after the machine's own state is loaded, which may have called the
- * driver: every saved field, the queue and the held list replace what is
+ * driver: every saved field, the queues and the held list replace what is
  * there. */
 static bool GBASIONetlinkLoadState(struct GBASIODriver* driver, const void* state, size_t size) {
 	struct GBASIONetlink* nl = (struct GBASIONetlink*) driver;
@@ -1817,6 +1844,8 @@ static bool GBASIONetlinkLoadState(struct GBASIODriver* driver, const void* stat
 	int32_t linkUntil;
 	int32_t queueUntil;
 	int32_t completeUntil;
+	bool joyBooked;
+	int32_t joyUntil;
 	unsigned i;
 
 	if (!GBASIONetlinkStateValid(state, size)) {
@@ -1891,6 +1920,20 @@ static bool GBASIONetlinkLoadState(struct GBASIODriver* driver, const void* stat
 		memcpy(nl->held[i].message, p, NL_MSG_SIZE);
 		p += NL_MSG_SIZE;
 	}
+	p = &block[STATE_JOY_OFFSET];
+	nl->joyIndex = _take32(&p);
+	nl->joyPeers = _take32(&p);
+	nl->joyPublishedSafeUntil = _take64(&p);
+	nl->joyGrant = _take64(&p);
+	joyBooked = _take8(&p);
+	joyUntil = (int32_t) _take32(&p);
+	nl->joyQueueCount = _take32(&p);
+	for (i = 0; i < nl->joyQueueCount; ++i) {
+		nl->joyQueue[i].tick = _take64(&p);
+		nl->joyQueue[i].from = _take32(&p);
+		memcpy(nl->joyQueue[i].message, p, NL_MSG_SIZE);
+		p += NL_MSG_SIZE;
+	}
 
 	/* The first advance of the next frame may report any local tick. */
 	nl->frame = GBA_NETLINK_AT_EDGE;
@@ -1905,13 +1948,13 @@ static bool GBASIONetlinkLoadState(struct GBASIODriver* driver, const void* stat
 		driver->p->completeEvent.when = mTimingCurrentTime(timing) + completeUntil;
 	}
 
-	/* The block holds nothing of the GameCube port, so the commands it had
-	 * taken in belong to another timeline, and so does its promise. */
-	nl->joyGrant = RETRO_LINK_UNBOUNDED;
-	nl->joyPublishedSafeUntil = 0;
-	nl->joyQueueCount = 0;
-	mTimingDeschedule(timing, &nl->joyQueueEvent);
-	_readJoyPeers(nl);
+	/* As with the link cable's messages below, the GameCube's commands are
+	 * answered only under the membership they came in under. */
+	if (_readJoyPeers(nl)) {
+		nl->joyQueueCount = 0;
+		joyBooked = false;
+	}
+	_bookSaved(timing, &nl->joyQueueEvent, joyBooked, joyUntil);
 
 	/* Membership is the bus's, not the state's. Each queued message names its
 	 * sender in the membership the state was saved under, and a message
