@@ -483,7 +483,9 @@ void GBAVideoDeserialize(struct GBAVideo* video, const struct GBASerializedState
 		break;
 	case 2:
 		video->event.callback = _startHblank;
-		video->stallMask = _calculateStallMask(video->p, state->io[GBA_REG(DISPCNT)]);
+		if (state->io[GBA_REG(VCOUNT)] < GBA_VIDEO_VERTICAL_PIXELS) {
+			video->stallMask = _calculateStallMask(video->p, state->io[GBA_REG(DISPCNT)]);
+		}
 		break;
 	case 3:
 		video->event.callback = _startHdraw;
