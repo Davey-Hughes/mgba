@@ -525,6 +525,7 @@ void retro_init(void) {
 	memset(&link, 0, sizeof(link));
 	link.interface_version = RETRO_LINK_INTERFACE_VERSION;
 	link.ports = linkPortPtrs;
+	link.flags = RETRO_LINK_SAVE_IN_ADVANCE;
 	linkInterface = environCallback(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link) ? &link : NULL;
 
 	struct retro_input_descriptor inputDescriptors[] = {
@@ -696,7 +697,11 @@ void retro_run(void) {
 	}
 
 	if (GBASIONetlinkAttached(&netlink)) {
-		GBASIONetlinkFrameStart(&netlink);
+		if (GBASIONetlinkInAdvance(&netlink)) {
+			GBASIONetlinkFrameResume(&netlink);
+		} else {
+			GBASIONetlinkFrameStart(&netlink);
+		}
 		while (!GBASIONetlinkFrameDone(&netlink)) {
 			core->runLoop(core);
 		}

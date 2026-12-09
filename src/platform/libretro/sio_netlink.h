@@ -39,6 +39,14 @@ struct GBASIONetlinkQueued {
 	uint8_t message[GBA_NETLINK_MESSAGE_SIZE];
 };
 
+/* One port's entry in an advance, as it was asked. */
+struct GBASIONetlinkAdvance {
+	uint64_t local;
+	uint64_t safe;
+	uint64_t request;
+	uint32_t wake;
+};
+
 enum GBASIONetlinkFrame {
 	/* Between two retro_run calls, as in retro_load_game, retro_reset and
 	 * retro_unserialize. */
@@ -213,6 +221,17 @@ struct GBASIONetlink {
 	 * cycle on when the machine already stands past it. */
 	uint64_t eventLimit;
 
+	/* The advance being made, the link cable's entry first. A state saved
+	 * while it waits holds it, with the tick and lateness of the link event
+	 * that made it, whose work goes on after it; a load of that state sets
+	 * resume until the next retro_run makes the advance again. */
+	struct GBASIONetlinkAdvance advance[2];
+	unsigned advanceCount;
+	bool advancing;
+	bool resume;
+	uint64_t eventNow;
+	uint32_t eventLate;
+
 	struct GBASIONetlinkHeldSend held[GBA_NETLINK_MAX_HELD];
 	unsigned heldCount;
 
@@ -235,13 +254,21 @@ bool GBASIONetlinkStateValid(const void* state, size_t size);
  * transfer and what its peers sent. */
 void GBASIONetlinkForget(struct GBASIONetlink*);
 
-/* While a port is attached, retro_run calls GBASIONetlinkFrameStart, runs the
- * core until GBASIONetlinkFrameDone, then calls GBASIONetlinkFrameEnd. */
+/* While a port is attached, retro_run calls GBASIONetlinkFrameStart, or
+ * GBASIONetlinkFrameResume after a load of a state saved inside an advance,
+ * runs the core until GBASIONetlinkFrameDone, then calls
+ * GBASIONetlinkFrameEnd. */
 bool GBASIONetlinkAttached(const struct GBASIONetlink*);
 /* The frame-start advance, then the held sends, the membership and the
  * messages it made receivable; books the frame-end event a span after the
  * edge. */
 void GBASIONetlinkFrameStart(struct GBASIONetlink*);
+/* The state loaded last was saved inside an advance. */
+bool GBASIONetlinkInAdvance(const struct GBASIONetlink*);
+/* In place of the frame-start advance: makes the saved advance again, takes
+ * the messages it made receivable and finishes the link event's work, then
+ * books the frame-end event at the saved frame's end. */
+void GBASIONetlinkFrameResume(struct GBASIONetlink*);
 /* The frame-end event has fired. */
 bool GBASIONetlinkFrameDone(const struct GBASIONetlink*);
 /* The frame-end publish and the messages it made receivable; the frame-end
